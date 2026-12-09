@@ -17,7 +17,7 @@ fn message_id_is_a_string_and_deserialization_validates() {
 }
 
 #[test]
-fn databox_id_is_a_string_and_deserialization_checks_luhn32() {
+fn data_box_id_is_a_string_and_deserialization_checks_the_check_character() {
     let id = DataBoxId::new("egtk37z").unwrap();
     let json = serde_json::to_string(&id).unwrap();
     assert_eq!(json, r#""egtk37z""#);

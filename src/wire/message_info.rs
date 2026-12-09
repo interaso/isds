@@ -2,11 +2,11 @@ use roxmltree::Node;
 
 use crate::error::{Error, Result};
 use crate::model::{
-    DeliveryEvent, DeliveryInfo, MessageEnvelopeDetails, MessageId, MessageListQuery, MessagePage,
+    DeliveryEvent, DeliveryInfo, MessageEnvelopeDetails, MessageListQuery, MessagePage,
     MessageRecord,
 };
-use crate::wire::message_common;
-use crate::wire::soap::{self, ISDS_NS};
+use crate::wire::soap::{self, SoapVersion};
+use crate::wire::{message_common, xml};
 
 #[derive(Clone, Copy)]
 pub(crate) enum MessageListKind {
@@ -22,6 +22,13 @@ impl MessageListKind {
         }
     }
 
+    pub(crate) fn response_operation(self) -> &'static str {
+        match self {
+            Self::Sent => "GetListOfSentMessagesResponse",
+            Self::Received => "GetListOfReceivedMessagesResponse",
+        }
+    }
+
     fn organization_unit_element(self) -> &'static str {
         match self {
             Self::Sent => "dmSenderOrgUnitNum",
@@ -33,37 +40,29 @@ impl MessageListKind {
 pub(crate) fn list_request(kind: MessageListKind, query: &MessageListQuery) -> Result<Vec<u8>> {
     validate_query(query)?;
     let status_filter = status_filter(query)?;
-    soap::request(kind.operation(), |writer| {
-        soap::nillable_text_element(
-            writer,
-            "dmFromTime",
-            query.from.map(|value| value.to_string()).as_deref(),
-        )?;
-        soap::nillable_text_element(
-            writer,
-            "dmToTime",
-            query.to.map(|value| value.to_string()).as_deref(),
-        )?;
-        soap::nillable_text_element(
-            writer,
-            kind.organization_unit_element(),
-            query
-                .organization_unit_number
-                .map(|value| value.to_string())
-                .as_deref(),
-        )?;
-        soap::text_element(writer, "dmStatusFilter", &status_filter)?;
-        soap::text_element(writer, "dmOffset", &query.offset.to_string())?;
-        soap::text_element(writer, "dmLimit", &query.limit.to_string())?;
-        Ok(())
-    })
+    Ok(soap::request(
+        SoapVersion::Soap11,
+        kind.operation(),
+        |writer| {
+            xml::nillable_value(writer, "dmFromTime", query.from)?;
+            xml::nillable_value(writer, "dmToTime", query.to)?;
+            xml::nillable_value(
+                writer,
+                kind.organization_unit_element(),
+                query.organization_unit_number,
+            )?;
+            xml::text_element(writer, "dmStatusFilter", &status_filter)?;
+            xml::text_element(writer, "dmOffset", &query.offset.to_string())?;
+            xml::text_element(writer, "dmLimit", &query.limit.to_string())
+        },
+    ))
 }
 
 pub(crate) fn decode_list(response: Node<'_, '_>, query: &MessageListQuery) -> Result<MessagePage> {
     soap::status(response, "dm")?.into_result()?;
     let mut records = Vec::new();
-    if let Some(array) = soap::child(response, ISDS_NS, "dmRecords")? {
-        for record in soap::children(array, ISDS_NS, "dmRecord") {
+    if let Some(array) = xml::child(response, "dmRecords")? {
+        for record in xml::children(array, "dmRecord") {
             records.push(parse_record(record)?);
         }
     }
@@ -74,113 +73,39 @@ pub(crate) fn decode_list(response: Node<'_, '_>, query: &MessageListQuery) -> R
     })
 }
 
-pub(crate) fn delivery_info_request(id: &MessageId) -> Result<Vec<u8>> {
-    soap::request("GetDeliveryInfo", |writer| {
-        soap::text_element(writer, "dmID", id.as_str())
-    })
-}
-
 pub(crate) fn decode_delivery_info(response: Node<'_, '_>) -> Result<DeliveryInfo> {
-    if soap::child(response, ISDS_NS, "dmStatus")?.is_some() {
-        soap::status(response, "dm")?.into_result()?;
-    }
-    let delivery = soap::child(response, ISDS_NS, "dmDelivery")?
-        .filter(|node| !soap::is_nil(*node))
-        .ok_or_else(|| Error::invalid_response("dmDelivery is missing"))?;
-    let contents = soap::child(delivery, ISDS_NS, "dmDm")?
-        .ok_or_else(|| Error::invalid_response("dmDelivery/dmDm is missing"))?;
-    let envelope = message_common::parse_envelope(contents)?;
-    let hash = message_common::parse_hash(delivery)?;
-    let qualified_timestamp = message_common::decode_base64(
-        &soap::required_text_or_empty(delivery, ISDS_NS, "dmQTimestamp")?,
-        "dmQTimestamp",
-    )?;
-    let delivery_time = message_common::optional_timestamp(delivery, "dmDeliveryTime")?;
-    let acceptance_time = message_common::optional_timestamp(delivery, "dmAcceptanceTime")?;
-    let state = message_common::required_state(delivery)?;
-    let events_node = soap::child(delivery, ISDS_NS, "dmEvents")?
-        .ok_or_else(|| Error::invalid_response("dmEvents is missing"))?;
+    soap::check_optional_status(response, "dm")?;
+    let delivery = xml::required_child(response, "dmDelivery")?;
     let mut events = Vec::new();
-    for event in soap::children(events_node, ISDS_NS, "dmEvent") {
+    for event in xml::children(xml::required_child(delivery, "dmEvents")?, "dmEvent") {
         events.push(DeliveryEvent {
-            time: message_common::optional_timestamp(event, "dmEventTime")?,
-            description: soap::optional_text(event, ISDS_NS, "dmEventDescr")?,
+            time: xml::optional(event, "dmEventTime")?,
+            description: xml::optional_text(event, "dmEventDescr")?,
         });
     }
     if events.is_empty() {
         return Err(Error::invalid_response("dmEvents contains no events"));
     }
-
     Ok(DeliveryInfo {
-        envelope,
-        hash,
-        qualified_timestamp,
-        delivery_time,
-        acceptance_time,
-        state,
+        envelope: message_common::parse_envelope(xml::required_child(delivery, "dmDm")?)?,
+        status: message_common::parse_status(delivery)?,
+        integrity: message_common::parse_integrity(delivery)?,
         events,
     })
 }
 
-pub(crate) fn envelope_download_request(id: &MessageId) -> Result<Vec<u8>> {
-    soap::request("MessageEnvelopeDownload", |writer| {
-        soap::text_element(writer, "dmID", id.as_str())
-    })
-}
-
 pub(crate) fn decode_envelope_download(response: Node<'_, '_>) -> Result<MessageEnvelopeDetails> {
-    if soap::child(response, ISDS_NS, "dmStatus")?.is_some() {
-        soap::status(response, "dm")?.into_result()?;
-    }
-    let returned = soap::child(response, ISDS_NS, "dmReturnedMessageEnvelope")?
-        .filter(|node| !soap::is_nil(*node))
-        .ok_or_else(|| Error::invalid_response("dmReturnedMessageEnvelope is missing"))?;
-    let contents = soap::child(returned, ISDS_NS, "dmDm")?
-        .ok_or_else(|| Error::invalid_response("dmReturnedMessageEnvelope/dmDm is missing"))?;
-    let envelope = message_common::parse_envelope(contents)?;
-    let hash = message_common::parse_hash(returned)?;
-    let qualified_timestamp = message_common::decode_base64(
-        &soap::required_text_or_empty(returned, ISDS_NS, "dmQTimestamp")?,
-        "dmQTimestamp",
-    )?;
-    let delivery_time = message_common::optional_timestamp(returned, "dmDeliveryTime")?;
-    let acceptance_time = message_common::optional_timestamp(returned, "dmAcceptanceTime")?;
-    let state = message_common::required_state(returned)?;
-    let attachment_size = message_common::optional_i64(returned, "dmAttachmentSize")?;
-    let message_type = returned.attribute("dmType").map(str::to_owned);
-    let attachment_count = returned
-        .attribute("attsNum")
-        .map(|value| soap::parse(value, "attsNum"))
-        .transpose()?;
-    let special_message_flag = returned
-        .attribute("specMessFlag")
-        .map(|value| soap::parse(value, "specMessFlag"))
-        .transpose()?;
-
+    soap::check_optional_status(response, "dm")?;
+    let returned = xml::required_child(response, "dmReturnedMessageEnvelope")?;
     Ok(MessageEnvelopeDetails {
-        envelope,
-        hash,
-        qualified_timestamp,
-        delivery_time,
-        acceptance_time,
-        state,
-        attachment_size,
-        message_type,
-        mode: message_common::optional_message_mode(returned)?,
-        attachment_count,
-        special_message_flag,
-    })
-}
-
-pub(crate) fn mark_downloaded_request(id: &MessageId) -> Result<Vec<u8>> {
-    soap::request("MarkMessageAsDownloaded", |writer| {
-        soap::text_element(writer, "dmID", id.as_str())
+        envelope: message_common::parse_envelope(xml::required_child(returned, "dmDm")?)?,
+        status: message_common::parse_status(returned)?,
+        integrity: message_common::parse_integrity(returned)?,
     })
 }
 
 pub(crate) fn decode_mark_downloaded(response: Node<'_, '_>) -> Result<()> {
-    soap::status(response, "dm")?.into_result()?;
-    Ok(())
+    soap::status(response, "dm")?.into_result()
 }
 
 fn validate_query(query: &MessageListQuery) -> Result<()> {
@@ -198,63 +123,40 @@ fn validate_query(query: &MessageListQuery) -> Result<()> {
     }
     if query.from.zip(query.to).is_some_and(|(from, to)| from > to) {
         return Err(Error::invalid_input(
-            "time_range",
+            "to",
             "the delivery-time upper bound must not precede the lower bound",
         ));
     }
     Ok(())
 }
 
+/// Encodes the state filter as a bit mask with bit `n` set for state code `n`.
 fn status_filter(query: &MessageListQuery) -> Result<String> {
     let Some(states) = &query.states else {
         return Ok("-1".to_owned());
     };
     let mut mask = 0_u128;
     for state in states {
-        let code = state.code();
-        if code < 0 {
-            return Err(Error::invalid_input(
-                "states",
-                "message state codes cannot be negative",
-            ));
-        }
-        let bit = 1_u128.checked_shl(code as u32).ok_or_else(|| {
-            Error::invalid_input("states", "message state code exceeds the supported mask")
-        })?;
+        let bit = u32::try_from(state.code())
+            .ok()
+            .and_then(|code| 1_u128.checked_shl(code))
+            .ok_or_else(|| {
+                Error::invalid_input("states", "message state code is outside the filter mask")
+            })?;
         mask |= bit;
     }
     Ok(mask.to_string())
 }
 
 fn parse_record(node: Node<'_, '_>) -> Result<MessageRecord> {
-    let ordinal = soap::parse::<u32>(
-        &soap::required_text(node, ISDS_NS, "dmOrdinal")?,
-        "dmOrdinal",
-    )?;
+    let ordinal = xml::required(node, "dmOrdinal")?;
     if ordinal == 0 {
         return Err(Error::invalid_response("dmOrdinal must be at least 1"));
     }
-    let envelope = message_common::parse_envelope(node)?;
-    let state = message_common::required_state(node)?;
-    let attachment_size = message_common::optional_i64(node, "dmAttachmentSize")?;
-    let delivery_time = message_common::optional_timestamp(node, "dmDeliveryTime")?;
-    let acceptance_time = message_common::optional_timestamp(node, "dmAcceptanceTime")?;
-    let message_type = node.attribute("dmType").map(str::to_owned);
-    let special_message_flag = node
-        .attribute("specMessFlag")
-        .map(|value| soap::parse(value, "specMessFlag"))
-        .transpose()?;
-
     Ok(MessageRecord {
         ordinal,
-        envelope,
-        state,
-        attachment_size,
-        delivery_time,
-        acceptance_time,
-        message_type,
-        mode: message_common::optional_message_mode(node)?,
-        special_message_flag,
+        envelope: message_common::parse_envelope(node)?,
+        status: message_common::parse_status(node)?,
     })
 }
 
@@ -349,10 +251,10 @@ mod tests {
         assert_eq!(page.limit, 20);
         assert_eq!(page.records.len(), 1);
         let record = &page.records[0];
-        assert_eq!(record.state, MessageState::Unknown(42));
+        assert_eq!(record.status.state, MessageState::Unknown(42));
         assert_eq!(record.envelope.id.as_str(), "00042");
-        assert_eq!(record.mode, Some(MessageMode::Standard));
-        assert_eq!(record.special_message_flag, Some(4));
+        assert_eq!(record.status.mode, Some(MessageMode::Standard));
+        assert_eq!(record.status.special_message_flag, Some(4));
     }
 
     #[test]
@@ -376,11 +278,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(details.envelope.id.as_str(), "00042");
-        assert_eq!(details.message_type.as_deref(), Some("E"));
-        assert_eq!(details.mode, Some(MessageMode::Large));
-        assert_eq!(details.attachment_count, Some(7));
-        assert_eq!(details.special_message_flag, Some(2));
-        assert_eq!(details.qualified_timestamp.as_ref(), &[4, 5]);
+        assert_eq!(details.status.message_type.as_deref(), Some("E"));
+        assert_eq!(details.status.mode, Some(MessageMode::Large));
+        assert_eq!(details.status.attachment_count, Some(7));
+        assert_eq!(details.status.special_message_flag, Some(2));
+        assert_eq!(
+            details.integrity.qualified_timestamp.as_deref(),
+            Some(&[4_u8, 5][..])
+        );
     }
 
     #[test]
@@ -396,10 +301,24 @@ mod tests {
               </dmEvents></dmDelivery>
           </GetDeliveryInfoResponse></soap:Body></soap:Envelope>"#;
         let info = soap::decode(delivery, "GetDeliveryInfoResponse", decode_delivery_info).unwrap();
-        assert_eq!(info.state, MessageState::Read);
-        assert_eq!(info.qualified_timestamp.as_ref(), &[4, 5]);
+        assert_eq!(info.status.state, MessageState::Read);
+        assert_eq!(
+            info.integrity.qualified_timestamp.as_deref(),
+            Some(&[4_u8, 5][..])
+        );
         assert_eq!(info.events.len(), 1);
         assert_eq!(info.events[0].description.as_deref(), Some("Delivered"));
+
+        let without_timestamp = std::str::from_utf8(delivery)
+            .unwrap()
+            .replace("<dmQTimestamp>BAU=</dmQTimestamp>", "");
+        let info = soap::decode(
+            without_timestamp.as_bytes(),
+            "GetDeliveryInfoResponse",
+            decode_delivery_info,
+        )
+        .unwrap();
+        assert_eq!(info.integrity.qualified_timestamp, None);
 
         let mark = br#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
           <soap:Body><MarkMessageAsDownloadedResponse xmlns="http://isds.czechpoint.cz/v20">

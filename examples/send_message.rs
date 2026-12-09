@@ -4,7 +4,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::{env, io};
 
-use bytes::Bytes;
+use isds::bytes::Bytes;
 use isds::{Attachment, DataBoxId, OutgoingMessage};
 
 mod common;
@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     message.metadata.sender_reference_number = sender_reference;
 
     let client = common::client()?;
-    // The same call automatically handles ordinary and large-volume messages.
+    // The same call automatically handles standard and large messages.
     // Acceptance is not delivery; use delivery_info or sent-message lists later.
     let sent = client.send_message(&message, None).await?;
     println!("accepted message {}", sent.id);

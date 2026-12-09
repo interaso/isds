@@ -2,7 +2,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, EXPECT};
 use secrecy::{ExposeSecret, SecretString};
 
@@ -12,7 +11,10 @@ use crate::model::{
     Message, MessageEnvelopeDetails, MessageId, MessageListQuery, MessageMode, MessagePage,
     OutgoingMessage, SentMessage,
 };
-use crate::wire::{credit, databox, large_message, message, message_download, message_info, soap};
+use crate::wire::message_info::{self, MessageListKind};
+use crate::wire::{
+    credit, data_box, large_message, message_common, message_download, message_send, soap,
+};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,8 +49,8 @@ impl Environment {
 
 /// Username and password used for ISDS HTTP Basic authentication.
 ///
-/// The username and password are redacted from `Debug` output. Basic credentials
-/// are sent on every request; this authentication method does not establish a cookie session.
+/// Both fields are redacted from `Debug` output. Basic credentials are sent on
+/// every request; this authentication method does not establish a session.
 #[derive(Clone)]
 pub struct Credentials {
     username: String,
@@ -60,11 +62,12 @@ impl Credentials {
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
             username: username.into(),
-            password: SecretString::new(password.into().into_boxed_str()),
+            password: SecretString::from(password.into()),
         }
     }
 
     /// Returns the ISDS username.
+    #[must_use]
     pub fn username(&self) -> &str {
         &self.username
     }
@@ -83,7 +86,28 @@ impl fmt::Debug for Credentials {
 /// A concurrent, asynchronous ISDS client.
 ///
 /// Cloning this value is cheap. All clones share the same HTTP connection pool,
-/// credentials, endpoint selection, and limits.
+/// credentials, endpoints, and limits. Requests require a Tokio runtime.
+///
+/// Every method sends exactly one HTTP request per listed ISDS operation and
+/// never retries. Unless documented otherwise, methods can fail with
+/// [`Error::Transport`], [`Error::Authentication`], [`Error::Http`],
+/// [`Error::SoapFault`], [`Error::Service`], [`Error::ResponseTooLarge`], or
+/// [`Error::InvalidResponse`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use isds::{Client, Credentials, Environment};
+///
+/// # async fn example() -> isds::Result<()> {
+/// let client = Client::builder(Environment::Test)
+///     .credentials(Credentials::new("username", "password"))
+///     .build()?;
+/// let owner = client.owner_info().await?;
+/// println!("logged in to data box {:?}", owner.id);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<ClientInner>,
@@ -92,9 +116,9 @@ pub struct Client {
 struct ClientInner {
     http: reqwest::Client,
     credentials: Credentials,
-    base_url: String,
-    custom_base_url: bool,
     environment: Environment,
+    basic_url: String,
+    large_message_url: String,
     max_response_bytes: usize,
     large_message_threshold_bytes: u64,
     max_attachment_bytes: u64,
@@ -105,19 +129,30 @@ impl fmt::Debug for Client {
         formatter
             .debug_struct("Client")
             .field("environment", &self.inner.environment)
-            .field("base_url", &self.inner.base_url)
+            .field("basic_url", &self.inner.basic_url)
+            .field("large_message_url", &self.inner.large_message_url)
             .field("max_response_bytes", &self.inner.max_response_bytes)
             .field(
                 "large_message_threshold_bytes",
                 &self.inner.large_message_threshold_bytes,
             )
             .field("max_attachment_bytes", &self.inner.max_attachment_bytes)
-            .field("credentials", &"[REDACTED]")
+            .field("credentials", &self.inner.credentials)
             .finish()
     }
 }
 
-/// Builder for an asynchronous ISDS client.
+/// Builder for [`Client`], created by [`Client::builder`].
+///
+/// | Setting | Default |
+/// | --- | --- |
+/// | [`connect_timeout`](Self::connect_timeout) | 10 seconds |
+/// | [`timeout`](Self::timeout) | 30 seconds per request |
+/// | [`max_response_bytes`](Self::max_response_bytes) | 256 MiB |
+/// | [`large_message_threshold_bytes`](Self::large_message_threshold_bytes) | 20 MiB |
+/// | [`max_attachment_bytes`](Self::max_attachment_bytes) | 100 MiB |
+#[derive(Debug)]
+#[must_use]
 pub struct ClientBuilder {
     environment: Environment,
     credentials: Option<Credentials>,
@@ -147,74 +182,101 @@ impl Client {
     }
 
     /// Returns the environment selected during construction.
+    #[must_use]
     pub fn environment(&self) -> Environment {
         self.inner.environment
     }
 
-    /// Checks the state of a databox without retrieving its owner's personal details.
+    /// Checks the state of a data box without retrieving its owner's details.
+    ///
+    /// Uses `CheckDataBox`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Client`] for the common error cases.
+    #[doc(alias = "CheckDataBox")]
     pub async fn check_data_box(&self, id: &DataBoxId) -> Result<DataBoxState> {
-        let request = databox::check_data_box_request(id)?;
         self.execute(
             Service::DataBoxSearch,
-            request,
+            data_box::check_data_box_request(id),
             "CheckDataBoxResponse",
-            databox::decode_check_data_box,
+            data_box::decode_check_data_box,
         )
         .await
     }
 
-    /// Returns information about the databox authenticated by this client.
+    /// Returns information about the data box this client is logged in to.
+    ///
+    /// Uses `GetOwnerInfoFromLogin2`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Client`] for the common error cases.
+    #[doc(alias = "GetOwnerInfoFromLogin2")]
     pub async fn owner_info(&self) -> Result<DataBox> {
         self.execute(
             Service::DataBoxAccess,
-            databox::owner_info_request()?,
+            data_box::owner_info_request(),
             "GetOwnerInfoFromLogin2Response",
-            databox::decode_owner_info,
+            data_box::decode_owner_info,
         )
         .await
     }
 
-    /// Searches databoxes using exact-ID or owner/address filters.
+    /// Searches data boxes by exact ID or owner/address filters.
     ///
-    /// A no-result response is returned as an empty [`DataBoxSearchResult`].
-    /// Truncated results have [`DataBoxSearchResult::truncated`] set to `true`.
+    /// Uses `FindDataBox2`. A no-result response (`0002`) is returned as an
+    /// empty [`DataBoxSearchResult`]; a truncated one (`0003`) sets
+    /// [`DataBoxSearchResult::truncated`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] for an empty raw data box type, and
+    /// otherwise the common errors listed on [`Client`].
+    #[doc(alias = "FindDataBox2")]
     pub async fn find_data_boxes(&self, query: &DataBox) -> Result<DataBoxSearchResult> {
         self.execute(
             Service::DataBoxSearch,
-            databox::find_data_boxes_request(query)?,
+            data_box::find_data_boxes_request(query)?,
             "FindDataBox2Response",
-            databox::decode_find_data_boxes,
+            data_box::decode_find_data_boxes,
         )
         .await
     }
 
-    /// Looks up at most one databox by its exact identifier.
+    /// Looks up at most one data box by its exact ID.
     ///
-    /// Callers that need [`DataBoxSearchResult::postal_delivery_restricted`] should use
-    /// [`Client::find_data_boxes`] instead.
+    /// Callers that need [`DataBoxSearchResult::postal_delivery_restricted`]
+    /// should use [`Client::find_data_boxes`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidResponse`] when ISDS reports a truncated result
+    /// or more than one record, and otherwise the common errors listed on [`Client`].
+    #[doc(alias = "FindDataBox2")]
     pub async fn find_data_box(&self, id: &DataBoxId) -> Result<Option<DataBox>> {
         let mut result = self.find_data_boxes(&DataBox::by_id(id.clone())).await?;
-        if result.truncated {
+        if result.truncated || result.boxes.len() > 1 {
             return Err(Error::invalid_response(
-                "an exact databox ID lookup returned a truncated result",
-            ));
-        }
-        if result.boxes.len() > 1 {
-            return Err(Error::invalid_response(
-                "an exact databox ID lookup returned multiple records",
+                "an exact data box ID lookup returned more than one record",
             ));
         }
         Ok(result.boxes.pop())
     }
 
-    /// Returns current credit or credit history for an accessible databox.
+    /// Returns current credit or credit history of an accessible data box.
     ///
-    /// Ordinary users may query only their own databox. Credit values are exact
-    /// integer haléře. History intervals are limited to 12 months by ISDS.
+    /// Uses `DataBoxCreditInfo`. Ordinary users may query only their own data
+    /// box. Credit values are exact integer haléře.
+    ///
+    /// # Errors
+    ///
+    /// See [`Client`] for the common error cases.
+    #[doc(alias = "DataBoxCreditInfo")]
     pub async fn credit_info(&self, query: &CreditQuery) -> Result<CreditInfo> {
         self.execute(
             Service::DataBoxSearch,
-            credit::credit_info_request(query)?,
+            credit::credit_info_request(query),
             "DataBoxCreditInfoResponse",
             credit::decode_credit_info,
         )
@@ -223,23 +285,41 @@ impl Client {
 
     /// Sends one message using automatic, standard, or large-message mode.
     ///
-    /// `None` selects large-message transport when decoded attachments exceed the
-    /// configured threshold (20 MiB by default); equality remains standard.
-    /// `Some(MessageMode::Standard)` forces `CreateMessage`, while
-    /// `Some(MessageMode::Large)` forces sequential uploads followed by
-    /// `CreateBigMessage`, regardless of the threshold.
+    /// `None` selects the large-message operations when the decoded attachment
+    /// total exceeds the configured threshold (20 MiB by default); a total equal
+    /// to the threshold is sent as a standard message. `Some(MessageMode::Standard)`
+    /// forces `CreateMessage`, and `Some(MessageMode::Large)` forces sequential
+    /// `UploadAttachment` calls followed by `CreateBigMessage`.
     ///
     /// Success confirms acceptance by ISDS, not delivery. No upload or creation
-    /// operation is retried automatically. A transport failure during final
-    /// creation has an ambiguous outcome: reconcile through sent-message queries
-    /// before submitting the same content again.
+    /// is retried automatically. A transport failure during the final creation
+    /// has an ambiguous outcome: reconcile through
+    /// [`list_sent_messages`](Self::list_sent_messages) before sending the same
+    /// content again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] before any request when the message has
+    /// no or more than 100 attachments, an annotation over 255 characters, a
+    /// reference or file identifier over 50 characters, a `message_type` that is
+    /// not exactly one character, an empty attachment role, or attachments
+    /// exceeding [`ClientBuilder::max_attachment_bytes`]. Otherwise returns the
+    /// common errors listed on [`Client`]; [`Error::InvalidResponse`] also
+    /// reports a large-message upload hash mismatch.
+    #[doc(alias = "CreateMessage")]
+    #[doc(alias = "CreateBigMessage")]
+    #[doc(alias = "UploadAttachment")]
     pub async fn send_message(
         &self,
         message: &OutgoingMessage,
         mode: Option<MessageMode>,
     ) -> Result<SentMessage> {
-        message::validate_outgoing(message)?;
-        let attachment_bytes = attachment_bytes(message)?;
+        message_send::validate_outgoing(message)?;
+        let attachment_bytes: u64 = message
+            .attachments
+            .iter()
+            .map(|attachment| attachment.content().len() as u64)
+            .sum();
         if attachment_bytes > self.inner.max_attachment_bytes {
             return Err(Error::invalid_input(
                 "attachments",
@@ -258,9 +338,9 @@ impl Client {
         } else {
             self.execute(
                 Service::MessageOperations,
-                message::create_message_request(message)?,
+                message_send::create_message_request(message)?,
                 "CreateMessageResponse",
-                message::decode_create_message,
+                message_send::decode_create_message,
             )
             .await
         }
@@ -284,37 +364,57 @@ impl Client {
             Service::LargeMessage,
             large_message::create_large_message_request(message, &uploaded)?,
             "CreateBigMessageResponse",
-            large_message::decode_create_large_message,
+            message_send::decode_create_message,
         )
         .await
     }
 
     /// Lists one explicitly requested page of sent messages.
     ///
-    /// Time bounds filter `dmDeliveryTime`. Offsets are one-based; no automatic
-    /// pagination or hidden additional requests are performed.
+    /// Uses `GetListOfSentMessages`. Time bounds filter the delivery time.
+    /// Offsets are one-based; no automatic pagination is performed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] for a zero offset or limit, a reversed
+    /// time range, or a state code outside `0..=127`, and otherwise the common errors
+    /// listed on [`Client`].
+    #[doc(alias = "GetListOfSentMessages")]
     pub async fn list_sent_messages(&self, query: &MessageListQuery) -> Result<MessagePage> {
-        self.execute(
-            Service::MessageInfo,
-            message_info::list_request(message_info::MessageListKind::Sent, query)?,
-            "GetListOfSentMessagesResponse",
-            |response| message_info::decode_list(response, query),
-        )
-        .await
+        self.list_messages(MessageListKind::Sent, query).await
     }
 
     /// Lists one explicitly requested page of received messages.
     ///
+    /// Uses `GetListOfReceivedMessages`. Paging and filters behave as in
+    /// [`list_sent_messages`](Self::list_sent_messages).
+    ///
     /// # Legal side effect
     ///
-    /// ISDS documents that this operation can trigger **legal delivery-by-login**
-    /// for messages the authenticated user may read. It is not a harmless probe.
-    /// Do not use it as a background production poll without intending that effect.
+    /// ISDS documents that this operation can trigger **legal delivery by
+    /// login** for messages the authenticated user may read. It is not a
+    /// harmless probe; do not poll production with it unless that effect is
+    /// intended.
+    ///
+    /// # Errors
+    ///
+    /// As for [`list_sent_messages`](Self::list_sent_messages). ISDS may
+    /// return [`ServiceErrorKind::DeliveryInProgress`](crate::ServiceErrorKind::DeliveryInProgress)
+    /// while it processes delivery.
+    #[doc(alias = "GetListOfReceivedMessages")]
     pub async fn list_received_messages(&self, query: &MessageListQuery) -> Result<MessagePage> {
+        self.list_messages(MessageListKind::Received, query).await
+    }
+
+    async fn list_messages(
+        &self,
+        kind: MessageListKind,
+        query: &MessageListQuery,
+    ) -> Result<MessagePage> {
         self.execute(
             Service::MessageInfo,
-            message_info::list_request(message_info::MessageListKind::Received, query)?,
-            "GetListOfReceivedMessagesResponse",
+            message_info::list_request(kind, query)?,
+            kind.response_operation(),
             |response| message_info::decode_list(response, query),
         )
         .await
@@ -322,53 +422,57 @@ impl Client {
 
     /// Downloads a received message using automatic, standard, or large-message mode.
     ///
-    /// `None` performs `MessageEnvelopeDownload` followed by either
-    /// `MessageDownload` or `BigMessageDownload`, making two service requests.
-    /// `Some(MessageMode::Standard)` or `Some(MessageMode::Large)` forces the
-    /// corresponding download directly and avoids the envelope request.
+    /// `None` calls `MessageEnvelopeDownload` and then `MessageDownload` or
+    /// `BigMessageDownload`, making two requests; an envelope without a mode is
+    /// downloaded as a standard message. `Some(MessageMode::Standard)`
+    /// or `Some(MessageMode::Large)` calls the corresponding download directly,
+    /// which is useful when [`MessageStatus::mode`](crate::MessageStatus::mode)
+    /// is already known from a list.
     ///
-    /// Messages in states 4 or 5 are not yet downloadable; ISDS can return status
-    /// `1222`. A received-message list performs the separate delivery-by-login
-    /// step. No local cryptographic signature verification is performed.
+    /// Downloading does not by itself perform legal delivery; listing received
+    /// messages does. No local signature verification is performed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceErrorKind::MessageNotDownloadable`](crate::ServiceErrorKind::MessageNotDownloadable)
+    /// (`1222`) for messages that are not yet delivered, and
+    /// [`Error::InvalidResponse`] when the returned message ID differs from `id`
+    /// or the attachment count does not match. Otherwise returns the common
+    /// errors listed on [`Client`].
+    #[doc(alias = "MessageDownload")]
+    #[doc(alias = "BigMessageDownload")]
     pub async fn download_message(
         &self,
         id: &MessageId,
         mode: Option<MessageMode>,
     ) -> Result<Message> {
-        match mode {
-            Some(MessageMode::Standard) => self.download_standard_message(id).await,
-            Some(MessageMode::Large) => self.download_large_message(id).await,
-            None => {
-                let envelope = self.download_message_envelope(id).await?;
-                if envelope.mode == Some(MessageMode::Large) {
-                    self.download_large_message(id).await
-                } else {
-                    self.download_standard_message(id).await
-                }
-            }
-        }
-    }
-
-    async fn download_standard_message(&self, id: &MessageId) -> Result<Message> {
-        let message = self
-            .execute(
-                Service::MessageOperations,
-                message_download::download_request(id)?,
-                "MessageDownloadResponse",
-                message_download::decode_download,
-            )
-            .await?;
-        ensure_message_id(id, &message.envelope.id)?;
-        Ok(message)
-    }
-
-    async fn download_large_message(&self, id: &MessageId) -> Result<Message> {
-        let message = self
-            .execute(
+        let mode = match mode {
+            Some(mode) => mode,
+            None => self
+                .download_message_envelope(id)
+                .await?
+                .status
+                .mode
+                .unwrap_or(MessageMode::Standard),
+        };
+        let (service, operation, response_operation) = match mode {
+            MessageMode::Large => (
                 Service::LargeMessage,
-                large_message::large_message_download_request(id)?,
+                "BigMessageDownload",
                 "BigMessageDownloadResponse",
-                large_message::decode_large_message_download,
+            ),
+            MessageMode::Standard => (
+                Service::MessageOperations,
+                "MessageDownload",
+                "MessageDownloadResponse",
+            ),
+        };
+        let message = self
+            .execute(
+                service,
+                message_common::message_id_request(service.soap_version(), operation, id),
+                response_operation,
+                message_download::decode_download,
             )
             .await?;
         ensure_message_id(id, &message.envelope.id)?;
@@ -377,8 +481,15 @@ impl Client {
 
     /// Downloads a received-message envelope without attachment content.
     ///
-    /// The result identifies ordinary versus large-volume messages and includes the
-    /// attachment count when supplied by ISDS. It also works for erased messages.
+    /// Uses `MessageEnvelopeDownload`. The result identifies standard versus
+    /// large messages and includes the attachment count when ISDS supplies it.
+    /// It also works for erased messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidResponse`] when the returned message ID differs
+    /// from `id`, and otherwise the common errors listed on [`Client`].
+    #[doc(alias = "MessageEnvelopeDownload")]
     pub async fn download_message_envelope(
         &self,
         id: &MessageId,
@@ -386,7 +497,11 @@ impl Client {
         let envelope = self
             .execute(
                 Service::MessageInfo,
-                message_info::envelope_download_request(id)?,
+                message_common::message_id_request(
+                    soap::SoapVersion::Soap11,
+                    "MessageEnvelopeDownload",
+                    id,
+                ),
                 "MessageEnvelopeDownloadResponse",
                 message_info::decode_envelope_download,
             )
@@ -395,14 +510,25 @@ impl Client {
         Ok(envelope)
     }
 
-    /// Retrieves unsigned delivery information and ordered delivery events.
+    /// Retrieves unsigned delivery information and delivery events.
     ///
-    /// This operation does not perform local signature or legal-validity verification.
+    /// Uses `GetDeliveryInfo`. No local signature or legal-validity
+    /// verification is performed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidResponse`] when the returned message ID differs
+    /// from `id`, and otherwise the common errors listed on [`Client`].
+    #[doc(alias = "GetDeliveryInfo")]
     pub async fn delivery_info(&self, id: &MessageId) -> Result<DeliveryInfo> {
         let delivery = self
             .execute(
                 Service::MessageInfo,
-                message_info::delivery_info_request(id)?,
+                message_common::message_id_request(
+                    soap::SoapVersion::Soap11,
+                    "GetDeliveryInfo",
+                    id,
+                ),
                 "GetDeliveryInfoResponse",
                 message_info::decode_delivery_info,
             )
@@ -411,15 +537,23 @@ impl Client {
         Ok(delivery)
     }
 
-    /// Marks a received message as read (state 7) using `MarkMessageAsDownloaded`.
+    /// Marks a received message as read (state 7).
     ///
-    /// This does not cause legal delivery. Download and durably persist or hand off
-    /// the message before calling this method. The operation is never retried
-    /// automatically.
-    pub async fn mark_message_downloaded(&self, id: &MessageId) -> Result<()> {
+    /// Uses `MarkMessageAsDownloaded`. This does not cause legal delivery.
+    /// Download and durably persist the message before calling this method.
+    ///
+    /// # Errors
+    ///
+    /// See [`Client`] for the common error cases.
+    #[doc(alias = "MarkMessageAsDownloaded")]
+    pub async fn mark_message_read(&self, id: &MessageId) -> Result<()> {
         self.execute(
             Service::MessageInfo,
-            message_info::mark_downloaded_request(id)?,
+            message_common::message_id_request(
+                soap::SoapVersion::Soap11,
+                "MarkMessageAsDownloaded",
+                id,
+            ),
             "MarkMessageAsDownloadedResponse",
             message_info::decode_mark_downloaded,
         )
@@ -441,26 +575,23 @@ impl Client {
             )
         )
     )]
-    pub(crate) async fn execute<T>(
+    async fn execute<T>(
         &self,
         service: Service,
         request: Vec<u8>,
         response_operation: &str,
         decode_response: impl FnOnce(roxmltree::Node<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        let base_url = if matches!(service, Service::LargeMessage | Service::LargeMessageUpload)
-            && !self.inner.custom_base_url
-        {
-            self.inner.environment.large_message_base_url()
+        let base_url = if service.is_large_message() {
+            &self.inner.large_message_url
         } else {
-            self.inner.base_url.as_str()
+            &self.inner.basic_url
         };
-        let url = format!("{}{}", base_url, service.path());
         let version = service.soap_version();
         let mut http_request = self
             .inner
             .http
-            .post(url)
+            .post(format!("{base_url}{}", service.path()))
             .basic_auth(
                 &self.inner.credentials.username,
                 Some(self.inner.credentials.password.expose_secret()),
@@ -471,17 +602,13 @@ impl Client {
         if version == soap::SoapVersion::Soap11 {
             http_request = http_request.header("SOAPAction", "\"\"");
         }
-        if service.expect_continue() {
+        if service == Service::LargeMessageUpload {
             http_request = http_request.header(EXPECT, "100-continue");
         }
-        let response = match http_request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("ISDS transport request failed");
-                return Err(error.into());
-            }
-        };
+        let response = http_request.send().await.inspect_err(|_| {
+            #[cfg(feature = "tracing")]
+            tracing::debug!("ISDS transport request failed");
+        })?;
 
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -492,14 +619,12 @@ impl Client {
             });
         }
 
-        let body = match read_bounded(response, self.inner.max_response_bytes).await {
-            Ok(body) => body,
-            Err(error) => {
+        let body = read_bounded(response, self.inner.max_response_bytes)
+            .await
+            .inspect_err(|_| {
                 #[cfg(feature = "tracing")]
                 tracing::debug!("ISDS response body could not be read");
-                return Err(error);
-            }
-        };
+            })?;
         #[cfg(feature = "tracing")]
         tracing::debug!(
             http_status = status.as_u16(),
@@ -518,8 +643,9 @@ impl Client {
                 }),
             }
         };
-        // Let hyper finish releasing the connection before callers immediately
-        // chain another request on tokio's current-thread runtime.
+        // Give hyper's connection task a chance to return the pooled connection.
+        // Without this, a caller that immediately sends the next request on a
+        // current-thread runtime can find no idle connection and open another.
         tokio::task::yield_now().await;
         result
     }
@@ -533,7 +659,7 @@ impl Client {
 }
 
 impl ClientBuilder {
-    /// Sets the username/password credentials used on every request.
+    /// Sets the username/password credentials sent with every request.
     pub fn credentials(mut self, credentials: Credentials) -> Self {
         self.credentials = Some(credentials);
         self
@@ -545,74 +671,70 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets the total request timeout. The default is 30 seconds.
+    /// Sets the total timeout of each HTTP request. The default is 30 seconds.
+    ///
+    /// Increase it for large uploads or downloads over slow connections.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Sets the maximum buffered response size in bytes.
+    /// Sets the maximum buffered response size in bytes. The default is 256 MiB.
     ///
-    /// The default is 256 MiB. Ordinary and large-message attachments can be base64 encoded,
-    /// so downloading them requires substantially more memory than their decoded size.
+    /// Attachments are base64 encoded in responses, so downloading them needs
+    /// about a third more memory than their decoded size, plus parsing overhead.
     pub fn max_response_bytes(mut self, limit: usize) -> Self {
         self.max_response_bytes = limit;
         self
     }
 
-    /// Sets the nominal decoded-attachment threshold for automatic large-message selection.
+    /// Sets the decoded attachment total above which `send_message(_, None)`
+    /// uses the large-message operations. The default is 20 MiB.
     ///
-    /// The default is 20 MiB. ISDS documents an overlapping, non-fixed boundary
-    /// around 20 MB, so this setting allows target-environment tuning. Equality
-    /// uses ordinary `CreateMessage`; only a larger total uses large-volume transport.
+    /// ISDS documents an overlapping, non-fixed boundary around 20 MB, so this
+    /// setting allows tuning. A total equal to the threshold is sent as a
+    /// standard message.
     pub fn large_message_threshold_bytes(mut self, threshold: u64) -> Self {
         self.large_message_threshold_bytes = threshold;
         self
     }
 
-    /// Sets the maximum total decoded attachment content accepted for sending.
-    ///
-    /// The default is 100 MiB. ISDS applies this limit to attachment content, not
-    /// to the larger base64-encoded SOAP representation.
+    /// Sets the maximum decoded attachment total accepted for sending.
+    /// The default is 100 MiB, the ISDS limit for large messages.
     pub fn max_attachment_bytes(mut self, maximum: u64) -> Self {
         self.max_attachment_bytes = maximum;
         self
     }
 
     /// Builds the client without performing any network request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] when credentials are missing, a timeout
+    /// or limit is zero, or the large-message threshold is not smaller than the
+    /// attachment maximum, and [`Error::Transport`] when the TLS backend cannot
+    /// be initialized.
     pub fn build(self) -> Result<Client> {
+        let (basic_url, large_message_url, https_only) = self.endpoints();
         let credentials = self
             .credentials
             .ok_or_else(|| Error::invalid_input("credentials", "credentials are required"))?;
-        if self.connect_timeout.is_zero() {
-            return Err(Error::invalid_input(
-                "connect_timeout",
-                "timeout must be greater than zero",
-            ));
-        }
-        if self.timeout.is_zero() {
-            return Err(Error::invalid_input(
-                "timeout",
-                "timeout must be greater than zero",
-            ));
-        }
-        if self.max_response_bytes == 0 {
-            return Err(Error::invalid_input(
-                "max_response_bytes",
-                "limit must be greater than zero",
-            ));
-        }
-        if self.large_message_threshold_bytes == 0 {
-            return Err(Error::invalid_input(
+        for (is_zero, field) in [
+            (self.connect_timeout.is_zero(), "connect_timeout"),
+            (self.timeout.is_zero(), "timeout"),
+            (self.max_response_bytes == 0, "max_response_bytes"),
+            (
+                self.large_message_threshold_bytes == 0,
                 "large_message_threshold_bytes",
-                "threshold must be greater than zero",
-            ));
-        }
-        if self.max_attachment_bytes == 0 {
-            return Err(Error::invalid_input(
-                "max_attachment_bytes",
-                "maximum must be greater than zero",
-            ));
+            ),
+            (self.max_attachment_bytes == 0, "max_attachment_bytes"),
+        ] {
+            if is_zero {
+                return Err(Error::invalid_input(
+                    field,
+                    "value must be greater than zero",
+                ));
+            }
         }
         if self.large_message_threshold_bytes >= self.max_attachment_bytes {
             return Err(Error::invalid_input(
@@ -620,15 +742,6 @@ impl ClientBuilder {
                 "threshold must be smaller than the maximum attachment size",
             ));
         }
-
-        #[cfg(test)]
-        let (base_url, https_only, custom_base_url) = match self.test_base_url {
-            Some(url) => (url, false, true),
-            None => (self.environment.basic_base_url().to_owned(), true, false),
-        };
-        #[cfg(not(test))]
-        let (base_url, https_only, custom_base_url) =
-            (self.environment.basic_base_url().to_owned(), true, false);
 
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -643,14 +756,28 @@ impl ClientBuilder {
             inner: Arc::new(ClientInner {
                 http,
                 credentials,
-                base_url: base_url.trim_end_matches('/').to_owned(),
-                custom_base_url,
                 environment: self.environment,
+                basic_url,
+                large_message_url,
                 max_response_bytes: self.max_response_bytes,
                 large_message_threshold_bytes: self.large_message_threshold_bytes,
                 max_attachment_bytes: self.max_attachment_bytes,
             }),
         })
+    }
+
+    /// Returns the basic and large-message base URLs and whether HTTPS is required.
+    fn endpoints(&self) -> (String, String, bool) {
+        #[cfg(test)]
+        if let Some(url) = &self.test_base_url {
+            let url = url.trim_end_matches('/').to_owned();
+            return (url.clone(), url, false);
+        }
+        (
+            self.environment.basic_base_url().to_owned(),
+            self.environment.large_message_base_url().to_owned(),
+            true,
+        )
     }
 
     #[cfg(test)]
@@ -663,8 +790,9 @@ impl ClientBuilder {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Service {
+/// An ISDS web service, which determines the endpoint path and SOAP version.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Service {
     MessageOperations,
     MessageInfo,
     LargeMessage,
@@ -674,18 +802,16 @@ pub(crate) enum Service {
 }
 
 impl Service {
-    fn soap_version(self) -> soap::SoapVersion {
-        match self {
-            Self::MessageOperations
-            | Self::MessageInfo
-            | Self::DataBoxSearch
-            | Self::DataBoxAccess => soap::SoapVersion::Soap11,
-            Self::LargeMessage | Self::LargeMessageUpload => soap::SoapVersion::Soap12,
-        }
+    fn is_large_message(self) -> bool {
+        matches!(self, Self::LargeMessage | Self::LargeMessageUpload)
     }
 
-    fn expect_continue(self) -> bool {
-        matches!(self, Self::LargeMessageUpload)
+    fn soap_version(self) -> soap::SoapVersion {
+        if self.is_large_message() {
+            soap::SoapVersion::Soap12
+        } else {
+            soap::SoapVersion::Soap11
+        }
     }
 
     fn path(self) -> &'static str {
@@ -699,28 +825,11 @@ impl Service {
     }
 }
 
-fn attachment_bytes(message: &OutgoingMessage) -> Result<u64> {
-    message
-        .attachments
-        .iter()
-        .try_fold(0_u64, |total, attachment| {
-            total
-                .checked_add(attachment.content().len() as u64)
-                .ok_or_else(|| {
-                    Error::invalid_input("attachments", "total attachment size overflows u64")
-                })
-        })
-}
-
-fn use_large_message(
-    total_attachment_bytes: u64,
-    threshold: u64,
-    mode: Option<MessageMode>,
-) -> bool {
+fn use_large_message(attachment_bytes: u64, threshold: u64, mode: Option<MessageMode>) -> bool {
     match mode {
         Some(MessageMode::Standard) => false,
         Some(MessageMode::Large) => true,
-        None => total_attachment_bytes > threshold,
+        None => attachment_bytes > threshold,
     }
 }
 
@@ -734,7 +843,7 @@ fn ensure_message_id(expected: &MessageId, actual: &MessageId) -> Result<()> {
     }
 }
 
-async fn read_bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
@@ -742,12 +851,9 @@ async fn read_bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u
         return Err(Error::ResponseTooLarge { limit });
     }
 
-    let mut stream = response.bytes_stream();
     let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        let new_length = body.len().saturating_add(chunk.len());
-        if new_length > limit {
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > limit {
             return Err(Error::ResponseTooLarge { limit });
         }
         body.extend_from_slice(&chunk);
@@ -1082,7 +1188,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/DsManage"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(databox::owner_info_request().unwrap()).unwrap(),
+                String::from_utf8(data_box::owner_info_request()).unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(owner_body))
             .expect(1)
@@ -1098,7 +1204,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/df"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(databox::find_data_boxes_request(&query).unwrap()).unwrap(),
+                String::from_utf8(data_box::find_data_boxes_request(&query).unwrap()).unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(find_body))
             .expect(1)
@@ -1114,7 +1220,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/df"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(credit::credit_info_request(&credit_query).unwrap()).unwrap(),
+                String::from_utf8(credit::credit_info_request(&credit_query)).unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(credit_body))
             .expect(1)
@@ -1149,7 +1255,8 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/dz"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(message::create_message_request(&outgoing).unwrap()).unwrap(),
+                String::from_utf8(message_send::create_message_request(&outgoing).unwrap())
+                    .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(response))
             .expect(2)
@@ -1389,8 +1496,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/dz"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(message_download::download_request(&message_id).unwrap())
-                    .unwrap(),
+                String::from_utf8(message_common::message_id_request(
+                    soap::SoapVersion::Soap11,
+                    "MessageDownload",
+                    &message_id,
+                ))
+                .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(download_response))
             .expect(2)
@@ -1408,8 +1519,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/dx"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(message_info::delivery_info_request(&message_id).unwrap())
-                    .unwrap(),
+                String::from_utf8(message_common::message_id_request(
+                    soap::SoapVersion::Soap11,
+                    "GetDeliveryInfo",
+                    &message_id,
+                ))
+                .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(delivery_response))
             .expect(1)
@@ -1423,8 +1538,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/dx"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(message_info::mark_downloaded_request(&message_id).unwrap())
-                    .unwrap(),
+                String::from_utf8(message_common::message_id_request(
+                    soap::SoapVersion::Soap11,
+                    "MarkMessageAsDownloaded",
+                    &message_id,
+                ))
+                .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(mark_response))
             .expect(1)
@@ -1442,8 +1561,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/dx"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(message_info::envelope_download_request(&message_id).unwrap())
-                    .unwrap(),
+                String::from_utf8(message_common::message_id_request(
+                    soap::SoapVersion::Soap11,
+                    "MessageEnvelopeDownload",
+                    &message_id,
+                ))
+                .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(envelope_response))
             .expect(1)
@@ -1485,7 +1608,7 @@ mod tests {
                 .len(),
             1
         );
-        client.mark_message_downloaded(&message_id).await.unwrap();
+        client.mark_message_read(&message_id).await.unwrap();
         server.verify().await;
     }
 
@@ -1512,8 +1635,12 @@ mod tests {
                 "application/soap+xml; charset=utf-8",
             ))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(large_message::large_message_download_request(&id).unwrap())
-                    .unwrap(),
+                String::from_utf8(message_common::message_id_request(
+                    soap::SoapVersion::Soap12,
+                    "BigMessageDownload",
+                    &id,
+                ))
+                .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(large_response))
             .expect(2)
@@ -1531,7 +1658,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/dx"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(message_info::envelope_download_request(&id).unwrap()).unwrap(),
+                String::from_utf8(message_common::message_id_request(
+                    soap::SoapVersion::Soap11,
+                    "MessageEnvelopeDownload",
+                    &id,
+                ))
+                .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(envelope_response))
             .expect(2)
@@ -1539,7 +1671,7 @@ mod tests {
             .await;
 
         let message = client.download_message(&id, None).await.unwrap();
-        assert_eq!(message.mode, Some(MessageMode::Large));
+        assert_eq!(message.status.mode, Some(MessageMode::Large));
         assert_eq!(message.attachments.len(), 1);
         let forced = client
             .download_message(&id, Some(MessageMode::Large))
@@ -1547,8 +1679,8 @@ mod tests {
             .unwrap();
         assert_eq!(forced.envelope.id, id);
         let envelope = client.download_message_envelope(&id).await.unwrap();
-        assert_eq!(envelope.mode, Some(MessageMode::Large));
-        assert_eq!(envelope.attachment_count, Some(1));
+        assert_eq!(envelope.status.mode, Some(MessageMode::Large));
+        assert_eq!(envelope.status.attachment_count, Some(1));
         server.verify().await;
     }
 
@@ -1579,7 +1711,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/dz"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(message_download::download_request(&requested).unwrap()).unwrap(),
+                String::from_utf8(message_common::message_id_request(
+                    soap::SoapVersion::Soap11,
+                    "MessageDownload",
+                    &requested,
+                ))
+                .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(standard_response))
             .expect(1)
@@ -1599,9 +1736,11 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/vodz"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(
-                    large_message::large_message_download_request(&requested).unwrap(),
-                )
+                String::from_utf8(message_common::message_id_request(
+                    soap::SoapVersion::Soap12,
+                    "BigMessageDownload",
+                    &requested,
+                ))
                 .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(large_response))
@@ -1620,8 +1759,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/dx"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(message_info::envelope_download_request(&requested).unwrap())
-                    .unwrap(),
+                String::from_utf8(message_common::message_id_request(
+                    soap::SoapVersion::Soap11,
+                    "MessageEnvelopeDownload",
+                    &requested,
+                ))
+                .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(envelope_response))
             .expect(1)
@@ -1639,8 +1782,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/DS/dx"))
             .and(wiremock::matchers::body_string(
-                String::from_utf8(message_info::delivery_info_request(&requested).unwrap())
-                    .unwrap(),
+                String::from_utf8(message_common::message_id_request(
+                    soap::SoapVersion::Soap11,
+                    "GetDeliveryInfo",
+                    &requested,
+                ))
+                .unwrap(),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_string(delivery_response))
             .expect(1)
@@ -1682,7 +1829,7 @@ mod tests {
             .build()
             .unwrap();
         let error = client
-            .mark_message_downloaded(&MessageId::new("00042").unwrap())
+            .mark_message_read(&MessageId::new("00042").unwrap())
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Transport(_)));

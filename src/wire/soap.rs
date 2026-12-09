@@ -1,18 +1,16 @@
-use quick_xml::Writer;
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
-use roxmltree::{Document, Node, ParsingOptions};
+//! SOAP 1.1/1.2 envelopes, faults, and ISDS status blocks.
+
+use quick_xml::events::{BytesDecl, Event};
+use roxmltree::Node;
 
 use crate::error::{Error, Result, ServiceError};
+use crate::wire::ISDS_NS;
+use crate::wire::xml::{self, XSI_NS, XmlResult, XmlWriter};
 
-pub(crate) const ISDS_NS: &str = "http://isds.czechpoint.cz/v20";
 const SOAP_11_NS: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const SOAP_12_NS: &str = "http://www.w3.org/2003/05/soap-envelope";
-// These internal bounds leave ample room for protocol messages while preventing
-// tiny XML inputs from causing disproportionate tree allocation or deep nesting.
-const MAX_XML_NODES: u32 = 65_536;
-const MAX_XML_DEPTH: u32 = 128;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SoapVersion {
     Soap11,
     Soap12,
@@ -34,111 +32,46 @@ impl SoapVersion {
     }
 }
 
-pub(crate) type XmlResult = std::result::Result<(), quick_xml::Error>;
-
+/// Builds a complete SOAP request whose body contains one ISDS operation.
 pub(crate) fn request(
-    operation: &str,
-    write_operation: impl FnOnce(&mut Writer<Vec<u8>>) -> XmlResult,
-) -> Result<Vec<u8>> {
-    request_with_version(SoapVersion::Soap11, operation, write_operation)
-}
-
-pub(crate) fn request_with_version(
     version: SoapVersion,
     operation: &str,
-    write_operation: impl FnOnce(&mut Writer<Vec<u8>>) -> XmlResult,
-) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Vec::new());
-    write_envelope(&mut writer, version, operation, write_operation).map_err(|error| {
-        Error::invalid_input("xml", format!("could not encode request: {error}"))
-    })?;
-    Ok(writer.into_inner())
+    write_operation: impl FnOnce(&mut XmlWriter) -> XmlResult,
+) -> Vec<u8> {
+    let mut writer = XmlWriter::new(Vec::new());
+    write_envelope(&mut writer, version, operation, write_operation)
+        .expect("writing XML into a Vec<u8> cannot fail");
+    writer.into_inner()
 }
 
 fn write_envelope(
-    writer: &mut Writer<Vec<u8>>,
+    writer: &mut XmlWriter,
     version: SoapVersion,
     operation: &str,
-    write_operation: impl FnOnce(&mut Writer<Vec<u8>>) -> XmlResult,
+    write_operation: impl FnOnce(&mut XmlWriter) -> XmlResult,
 ) -> XmlResult {
     writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
-
-    let mut envelope = BytesStart::new("soap:Envelope");
-    envelope.push_attribute(("xmlns:soap", version.namespace()));
-    envelope.push_attribute(("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance"));
-    writer.write_event(Event::Start(envelope))?;
-    writer.write_event(Event::Start(BytesStart::new("soap:Body")))?;
-
-    let mut operation_start = BytesStart::new(operation);
-    operation_start.push_attribute(("xmlns", ISDS_NS));
-    writer.write_event(Event::Start(operation_start))?;
-    write_operation(writer)?;
-    writer.write_event(Event::End(BytesEnd::new(operation)))?;
-
-    writer.write_event(Event::End(BytesEnd::new("soap:Body")))?;
-    writer.write_event(Event::End(BytesEnd::new("soap:Envelope")))?;
+    writer
+        .create_element("soap:Envelope")
+        .with_attribute(("xmlns:soap", version.namespace()))
+        .with_attribute(("xmlns:xsi", XSI_NS))
+        .write_inner_content(|writer| {
+            xml::element(writer, "soap:Body", |writer| {
+                writer
+                    .create_element(operation)
+                    .with_attribute(("xmlns", ISDS_NS))
+                    .write_inner_content(write_operation)?;
+                Ok(())
+            })
+        })?;
     Ok(())
 }
 
-pub(crate) fn text_element(writer: &mut Writer<Vec<u8>>, name: &str, value: &str) -> XmlResult {
-    writer.write_event(Event::Start(BytesStart::new(name)))?;
-    writer.write_event(Event::Text(BytesText::new(value)))?;
-    writer.write_event(Event::End(BytesEnd::new(name)))?;
-    Ok(())
-}
-
-pub(crate) fn element(
-    writer: &mut Writer<Vec<u8>>,
-    name: &str,
-    write_contents: impl FnOnce(&mut Writer<Vec<u8>>) -> XmlResult,
-) -> XmlResult {
-    writer.write_event(Event::Start(BytesStart::new(name)))?;
-    write_contents(writer)?;
-    writer.write_event(Event::End(BytesEnd::new(name)))?;
-    Ok(())
-}
-
-pub(crate) fn nillable_text_element(
-    writer: &mut Writer<Vec<u8>>,
-    name: &str,
-    value: Option<&str>,
-) -> XmlResult {
-    match value {
-        Some(value) => text_element(writer, name, value),
-        None => {
-            let mut element = BytesStart::new(name);
-            element.push_attribute(("xsi:nil", "true"));
-            writer.write_event(Event::Empty(element))?;
-            Ok(())
-        }
-    }
-}
-
-pub(crate) fn parse<T: std::str::FromStr>(value: &str, name: &str) -> Result<T> {
-    value
-        .trim()
-        .parse()
-        .map_err(|_| Error::invalid_response(format!("{name} has an invalid value")))
-}
-
-pub(crate) fn parse_bool(value: &str, name: &str) -> Result<bool> {
-    match value.trim() {
-        "true" | "1" => Ok(true),
-        "false" | "0" => Ok(false),
-        _ => Err(Error::invalid_response(format!(
-            "{name} is not an XML boolean"
-        ))),
-    }
-}
-
-pub(crate) fn xml_bool(value: bool) -> &'static str {
-    if value { "true" } else { "false" }
-}
-
+/// A `dmStatus` or `dbStatus` block.
 pub(crate) struct Status {
     pub(crate) code: String,
-    pub(crate) message: String,
-    pub(crate) reference_number: Option<String>,
+    message: String,
+    reference_number: Option<String>,
 }
 
 impl Status {
@@ -146,34 +79,49 @@ impl Status {
         self.code == "0000"
     }
 
-    pub(crate) fn into_result(self) -> Result<Self> {
+    pub(crate) fn into_error(self) -> Error {
+        ServiceError::new(self.code, self.message, self.reference_number).into()
+    }
+
+    pub(crate) fn into_result(self) -> Result<()> {
         if self.is_success() {
-            Ok(self)
+            Ok(())
         } else {
             Err(self.into_error())
         }
     }
-
-    pub(crate) fn into_error(self) -> Error {
-        ServiceError::new(self.code, self.message, self.reference_number).into()
-    }
 }
 
+/// Reads the required `{prefix}Status` block, for example `dmStatus`.
+pub(crate) fn status(node: Node<'_, '_>, prefix: &str) -> Result<Status> {
+    let status_name = format!("{prefix}Status");
+    let status = xml::child(node, &status_name)?.ok_or_else(|| {
+        Error::invalid_response(format!("required XML element {status_name} is missing"))
+    })?;
+    Ok(Status {
+        code: xml::required_text(status, &format!("{prefix}StatusCode"))?,
+        message: xml::optional_text(status, &format!("{prefix}StatusMessage"))?.unwrap_or_default(),
+        reference_number: xml::optional_text(status, &format!("{prefix}StatusRefNumber"))?,
+    })
+}
+
+/// Fails on a non-success status block and succeeds when the block is absent.
+pub(crate) fn check_optional_status(node: Node<'_, '_>, prefix: &str) -> Result<()> {
+    if xml::child(node, &format!("{prefix}Status"))?.is_some() {
+        status(node, prefix)?.into_result()?;
+    }
+    Ok(())
+}
+
+/// Parses a SOAP response, maps faults to errors, and decodes one ISDS operation response.
 pub(crate) fn decode<T>(
     bytes: &[u8],
     operation: &str,
     decode_response: impl FnOnce(Node<'_, '_>) -> Result<T>,
 ) -> Result<T> {
-    let xml = std::str::from_utf8(bytes)
+    let text = std::str::from_utf8(bytes)
         .map_err(|_| Error::invalid_response("response is not UTF-8 XML"))?;
-    preflight(xml)?;
-    let options = ParsingOptions {
-        allow_dtd: false,
-        nodes_limit: MAX_XML_NODES,
-        ..ParsingOptions::default()
-    };
-    let document = Document::parse_with_options(xml, options)
-        .map_err(|_| Error::invalid_response("malformed XML response"))?;
+    let document = xml::parse_document(text)?;
 
     let envelope = document.root_element();
     let version = match envelope.tag_name().namespace() {
@@ -185,11 +133,14 @@ pub(crate) fn decode<T>(
             ));
         }
     };
-    require_tag(envelope, version.namespace(), "Envelope")?;
-    let body = child(envelope, version.namespace(), "Body")?
+    let namespace = version.namespace();
+    if envelope.tag_name().name() != "Envelope" {
+        return Err(Error::invalid_response("expected XML element Envelope"));
+    }
+    let body = xml::child_in(envelope, namespace, "Body")?
         .ok_or_else(|| Error::invalid_response("SOAP Body is missing"))?;
 
-    if let Some(fault) = child(body, version.namespace(), "Fault")? {
+    if let Some(fault) = xml::child_in(body, namespace, "Fault")? {
         let (code_name, message_name) = match version {
             SoapVersion::Soap11 => ("faultcode", "faultstring"),
             SoapVersion::Soap12 => ("Value", "Text"),
@@ -200,212 +151,16 @@ pub(crate) fn decode<T>(
         return Err(Error::SoapFault { code, message });
     }
 
-    let response = child(body, ISDS_NS, operation)?.ok_or_else(|| {
+    let response = xml::child(body, operation)?.ok_or_else(|| {
         Error::invalid_response(format!("SOAP Body does not contain {operation}"))
     })?;
     decode_response(response)
 }
 
-fn preflight(xml: &str) -> Result<()> {
-    let mut reader = quick_xml::Reader::from_str(xml);
-    let mut nodes = 0_u32;
-    let mut depth = 0_u32;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(element)) => {
-                nodes = preflight_node(nodes)?;
-                nodes = preflight_attributes(&element, nodes)?;
-                depth = depth.checked_add(1).ok_or_else(|| {
-                    Error::invalid_response("XML response exceeds the nesting limit")
-                })?;
-                if depth > MAX_XML_DEPTH {
-                    return Err(Error::invalid_response(
-                        "XML response exceeds the nesting limit",
-                    ));
-                }
-            }
-            Ok(Event::Empty(element)) => {
-                if depth >= MAX_XML_DEPTH {
-                    return Err(Error::invalid_response(
-                        "XML response exceeds the nesting limit",
-                    ));
-                }
-                nodes = preflight_node(nodes)?;
-                nodes = preflight_attributes(&element, nodes)?;
-            }
-            Ok(Event::End(_)) => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| Error::invalid_response("malformed XML response"))?;
-            }
-            Ok(Event::DocType(_)) => {
-                return Err(Error::invalid_response(
-                    "DTD is not allowed in XML responses",
-                ));
-            }
-            Ok(
-                Event::Text(_)
-                | Event::CData(_)
-                | Event::Comment(_)
-                | Event::Decl(_)
-                | Event::PI(_)
-                | Event::GeneralRef(_),
-            ) => {
-                nodes = preflight_node(nodes)?;
-            }
-            Err(_) => return Err(Error::invalid_response("malformed XML response")),
-        }
-    }
-    if depth != 0 {
-        return Err(Error::invalid_response("malformed XML response"));
-    }
-    Ok(())
-}
-
-fn preflight_node(nodes: u32) -> Result<u32> {
-    let nodes = nodes
-        .checked_add(1)
-        .ok_or_else(|| Error::invalid_response("XML response exceeds the node limit"))?;
-    if nodes > MAX_XML_NODES {
-        return Err(Error::invalid_response(
-            "XML response exceeds the node limit",
-        ));
-    }
-    Ok(nodes)
-}
-
-fn preflight_attributes(element: &BytesStart<'_>, mut nodes: u32) -> Result<u32> {
-    for attribute in element.attributes() {
-        if attribute.is_err() {
-            return Err(Error::invalid_response("malformed XML response"));
-        }
-        nodes = preflight_node(nodes)?;
-    }
-    Ok(nodes)
-}
-
-pub(crate) fn require_tag(node: Node<'_, '_>, namespace: &str, name: &str) -> Result<()> {
-    if node.tag_name().namespace() == Some(namespace) && node.tag_name().name() == name {
-        Ok(())
-    } else {
-        Err(Error::invalid_response(format!(
-            "expected XML element {name}"
-        )))
-    }
-}
-
-pub(crate) fn child<'a, 'input>(
-    node: Node<'a, 'input>,
-    namespace: &str,
-    name: &str,
-) -> Result<Option<Node<'a, 'input>>> {
-    let mut matches = children(node, namespace, name);
-    let first = matches.next();
-    if matches.next().is_some() {
-        return Err(Error::invalid_response(format!(
-            "XML element {name} occurs more than once"
-        )));
-    }
-    Ok(first)
-}
-
-pub(crate) fn children<'a, 'input>(
-    node: Node<'a, 'input>,
-    namespace: &str,
-    name: &str,
-) -> impl Iterator<Item = Node<'a, 'input>> {
-    node.children().filter(move |candidate| {
-        candidate.is_element()
-            && candidate.tag_name().namespace() == Some(namespace)
-            && candidate.tag_name().name() == name
-    })
-}
-
-pub(crate) fn is_nil(node: Node<'_, '_>) -> bool {
-    node.attribute(("http://www.w3.org/2001/XMLSchema-instance", "nil"))
-        .is_some_and(|value| value == "true" || value == "1")
-}
-
-pub(crate) fn optional_text(
-    node: Node<'_, '_>,
-    namespace: &str,
-    name: &str,
-) -> Result<Option<String>> {
-    let Some(element) = child(node, namespace, name)? else {
-        return Ok(None);
-    };
-    let content = simple_content(element, name)?;
-    if is_nil(element) {
-        if !content.is_empty() {
-            return Err(Error::invalid_response(format!(
-                "nil XML element {name} contains text"
-            )));
-        }
-        return Ok(None);
-    }
-    Ok(Some(content))
-}
-
-pub(crate) fn required_text(node: Node<'_, '_>, namespace: &str, name: &str) -> Result<String> {
-    optional_text(node, namespace, name)?
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| Error::invalid_response(format!("required XML element {name} is missing")))
-}
-
-pub(crate) fn required_text_or_empty(
-    node: Node<'_, '_>,
-    namespace: &str,
-    name: &str,
-) -> Result<String> {
-    let element = child(node, namespace, name)?.ok_or_else(|| {
-        Error::invalid_response(format!("required XML element {name} is missing"))
-    })?;
-    if is_nil(element) {
-        return Err(Error::invalid_response(format!(
-            "required XML element {name} is nil"
-        )));
-    }
-    simple_content(element, name)
-}
-
-fn simple_content(node: Node<'_, '_>, name: &str) -> Result<String> {
-    let mut content = String::new();
-    for child in node.children() {
-        if child.is_element() {
-            return Err(Error::invalid_response(format!(
-                "XML element {name} contains a nested element"
-            )));
-        }
-        if child.is_text()
-            && let Some(text) = child.text()
-        {
-            content.push_str(text);
-        }
-    }
-    Ok(content)
-}
-
-pub(crate) fn status(node: Node<'_, '_>, prefix: &str) -> Result<Status> {
-    let status_name = format!("{prefix}Status");
-    let code_name = format!("{prefix}StatusCode");
-    let message_name = format!("{prefix}StatusMessage");
-    let reference_name = format!("{prefix}StatusRefNumber");
-    let status = child(node, ISDS_NS, &status_name)?.ok_or_else(|| {
-        Error::invalid_response(format!("required XML element {status_name} is missing"))
-    })?;
-
-    Ok(Status {
-        code: required_text(status, ISDS_NS, &code_name)?,
-        message: optional_text(status, ISDS_NS, &message_name)?.unwrap_or_default(),
-        reference_number: optional_text(status, ISDS_NS, &reference_name)?,
-    })
-}
-
 fn descendant_text(node: Node<'_, '_>, name: &str) -> Result<Option<String>> {
     node.descendants()
         .find(|candidate| candidate.is_element() && candidate.tag_name().name() == name)
-        .map(|candidate| simple_content(candidate, name))
+        .map(|candidate| xml::simple_content(candidate, name))
         .transpose()
 }
 
@@ -423,28 +178,30 @@ mod tests {
     }
 
     #[test]
-    fn text_is_escaped_without_string_interpolation() {
-        let request = request("CheckDataBox", |writer| {
-            text_element(writer, "dbID", "Příliš & <žluťoučký>")
-        })
+    fn request_wraps_the_operation_in_the_isds_namespace() {
+        let xml = String::from_utf8(request(SoapVersion::Soap11, "CheckDataBox", |writer| {
+            xml::text_element(writer, "dbID", "Příliš & <žluťoučký>")
+        }))
         .unwrap();
-        let xml = String::from_utf8(request).unwrap();
-        assert!(xml.contains("Příliš &amp; &lt;žluťoučký&gt;"));
+        assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
+        assert!(xml.contains(r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soap:Body><CheckDataBox xmlns="http://isds.czechpoint.cz/v20">"#));
+        assert!(xml.contains("<dbID>Příliš &amp; &lt;žluťoučký&gt;</dbID>"));
+        assert!(xml.ends_with("</CheckDataBox></soap:Body></soap:Envelope>"));
     }
 
     #[test]
     fn simple_content_concatenates_text_and_preserves_nil_and_empty_semantics() {
-        let xml = operation_response(
+        let response = operation_response(
             r#"<value>first<!-- ignored --><![CDATA[+second]]><?test ignored?>+third</value>
               <nil xsi:nil="true"/><empty/>"#,
         );
         let (value, nil, missing, empty) =
-            decode(xml.as_bytes(), "CheckDataBoxResponse", |response| {
+            decode(response.as_bytes(), "CheckDataBoxResponse", |response| {
                 Ok((
-                    required_text(response, ISDS_NS, "value")?,
-                    optional_text(response, ISDS_NS, "nil")?,
-                    optional_text(response, ISDS_NS, "missing")?,
-                    required_text_or_empty(response, ISDS_NS, "empty")?,
+                    xml::required_text(response, "value")?,
+                    xml::optional_text(response, "nil")?,
+                    xml::optional_text(response, "missing")?,
+                    xml::required_text_or_empty(response, "empty")?,
                 ))
             })
             .unwrap();
@@ -455,28 +212,16 @@ mod tests {
     }
 
     #[test]
-    fn simple_content_rejects_nested_elements_and_duplicate_scalars() {
-        let nested = operation_response("<value>before<nested/>after</value>");
-        let error = decode(nested.as_bytes(), "CheckDataBoxResponse", |response| {
-            required_text(response, ISDS_NS, "value").map(|_| ())
-        })
-        .unwrap_err();
-        assert!(matches!(error, Error::InvalidResponse { .. }));
-
-        let duplicate = operation_response("<value>first</value><value>second</value>");
-        let error = decode(duplicate.as_bytes(), "CheckDataBoxResponse", |response| {
-            optional_text(response, ISDS_NS, "value").map(|_| ())
-        })
-        .unwrap_err();
-        assert!(matches!(error, Error::InvalidResponse { .. }));
-
-        for invalid_nil in [
+    fn simple_content_rejects_nested_elements_duplicates_and_non_empty_nil() {
+        for invalid in [
+            "<value>before<nested/>after</value>",
+            "<value>first</value><value>second</value>",
             r#"<value xsi:nil="true">text</value>"#,
             r#"<value xsi:nil="true"><nested/></value>"#,
         ] {
-            let xml = operation_response(invalid_nil);
-            let error = decode(xml.as_bytes(), "CheckDataBoxResponse", |response| {
-                optional_text(response, ISDS_NS, "value").map(|_| ())
+            let response = operation_response(invalid);
+            let error = decode(response.as_bytes(), "CheckDataBoxResponse", |response| {
+                xml::optional_text(response, "value").map(|_| ())
             })
             .unwrap_err();
             assert!(matches!(error, Error::InvalidResponse { .. }));
@@ -512,84 +257,16 @@ mod tests {
         let error = decode(
             conflicting_status.as_bytes(),
             "CheckDataBoxResponse",
-            |response| {
-                status(response, "db")?.into_result()?;
-                Ok(())
-            },
+            |response| status(response, "db")?.into_result(),
         )
         .unwrap_err();
         assert!(matches!(error, Error::InvalidResponse { .. }));
     }
 
     #[test]
-    fn document_type_definitions_are_rejected() {
-        let xml = br#"<!DOCTYPE soap:Envelope [<!ENTITY secret SYSTEM "file:///etc/passwd">]>
-            <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
-              <soap:Body />
-            </soap:Envelope>"#;
-        let error = decode(xml, "CheckDataBoxResponse", |_| Ok(())).unwrap_err();
-        assert!(matches!(error, Error::InvalidResponse { .. }));
-    }
-
-    #[test]
-    fn parser_limits_reject_excessive_depth_and_node_counts() {
-        let mut deep = String::from(
-            r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>"#,
-        );
-        deep.push_str(&"<x>".repeat(MAX_XML_DEPTH as usize));
-        let error = decode(deep.as_bytes(), "CheckDataBoxResponse", |_| Ok(())).unwrap_err();
-        assert!(matches!(
-            error,
-            Error::InvalidResponse { ref message } if message == "XML response exceeds the nesting limit"
-        ));
-
-        let mut wide = String::from(
-            r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>"#,
-        );
-        wide.push_str(&"<x/>".repeat(MAX_XML_NODES as usize));
-        let error = decode(wide.as_bytes(), "CheckDataBoxResponse", |_| Ok(())).unwrap_err();
-        assert!(matches!(
-            error,
-            Error::InvalidResponse { ref message } if message == "XML response exceeds the node limit"
-        ));
-
-        let mut attributes = String::from(
-            r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>"#,
-        );
-        attributes.push_str("<x");
-        for index in 0..MAX_XML_NODES {
-            attributes.push_str(&format!(" a{index}=\"\""));
-        }
-        attributes.push_str("/></soap:Body></soap:Envelope>");
-        let error = decode(attributes.as_bytes(), "CheckDataBoxResponse", |_| Ok(())).unwrap_err();
-        assert!(matches!(
-            error,
-            Error::InvalidResponse { ref message } if message == "XML response exceeds the node limit"
-        ));
-    }
-
-    #[test]
-    fn parser_errors_do_not_expose_response_tokens() {
-        let mismatched = br#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
-          <soap:Body><SENSITIVE_RESPONSE_TOKEN></soap:Body></soap:Envelope>"#;
-        let unbound_prefix = br#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
-          <soap:Body><secret:CheckDataBoxResponse>SENSITIVE_RESPONSE_TOKEN</secret:CheckDataBoxResponse>
-          </soap:Body></soap:Envelope>"#;
-        for xml in [mismatched.as_slice(), unbound_prefix.as_slice()] {
-            let error = decode(xml, "CheckDataBoxResponse", |_| Ok(())).unwrap_err();
-            let Error::InvalidResponse { message } = error else {
-                panic!("expected invalid response");
-            };
-            assert_eq!(message, "malformed XML response");
-            assert!(!message.contains("SENSITIVE_RESPONSE_TOKEN"));
-        }
-    }
-
-    #[test]
     fn soap_12_uses_its_own_envelope_and_fault_shape() {
-        let request =
-            request_with_version(SoapVersion::Soap12, "CreateBigMessage", |_| Ok(())).unwrap();
-        let xml = String::from_utf8(request).unwrap();
+        let xml = String::from_utf8(request(SoapVersion::Soap12, "CreateBigMessage", |_| Ok(())))
+            .unwrap();
         assert!(xml.contains("xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\""));
 
         let fault = br#"<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope">

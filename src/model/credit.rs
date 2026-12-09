@@ -4,65 +4,85 @@ use jiff::{Span, Timestamp};
 use crate::error::{Error, Result};
 use crate::model::DataBoxId;
 
-/// Query for current databox credit or a bounded credit-history interval.
+/// Query for current data box credit or a bounded credit-history interval.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreditQuery {
     id: DataBoxId,
-    from: Option<Date>,
-    to: Option<Date>,
+    start: Option<Date>,
+    end: Option<Date>,
 }
 
 impl CreditQuery {
     /// Creates a query that returns only the current credit.
+    #[must_use]
     pub fn current(id: DataBoxId) -> Self {
         Self {
             id,
-            from: None,
-            to: None,
+            start: None,
+            end: None,
         }
     }
 
-    /// Creates a credit-history query.
+    /// Creates a credit-history query for `start..end`.
     ///
-    /// ISDS limits history intervals to 12 months. Dates denote Czech-local
-    /// midnight; use tomorrow's date as the exclusive upper bound when today's
-    /// records should be included.
-    pub fn history(id: DataBoxId, from: Date, to: Date) -> Result<Self> {
-        if to < from {
+    /// Dates denote Czech-local midnight (`Europe/Prague`). `end` is exclusive:
+    /// use tomorrow's date to include today's events.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] when `end` precedes `start` or the
+    /// interval exceeds the 12 months permitted by ISDS.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use isds::{CreditQuery, DataBoxId};
+    /// use jiff::civil::date;
+    ///
+    /// let id = DataBoxId::new("n94k37v")?;
+    /// let query = CreditQuery::history(id, date(2026, 1, 1), date(2026, 2, 1))?;
+    /// assert_eq!(query.end(), Some(date(2026, 2, 1)));
+    /// # Ok::<(), isds::Error>(())
+    /// ```
+    pub fn history(id: DataBoxId, start: Date, end: Date) -> Result<Self> {
+        if end < start {
             return Err(Error::invalid_input(
-                "credit_history",
+                "end",
                 "the end date must not precede the start date",
             ));
         }
-        let maximum = from
+        let maximum = start
             .checked_add(Span::new().years(1))
-            .map_err(|error| Error::invalid_input("credit_history", error.to_string()))?;
-        if to > maximum {
+            .map_err(|error| Error::invalid_input("start", error.to_string()))?;
+        if end > maximum {
             return Err(Error::invalid_input(
-                "credit_history",
+                "end",
                 "the history interval must not exceed 12 months",
             ));
         }
         Ok(Self {
             id,
-            from: Some(from),
-            to: Some(to),
+            start: Some(start),
+            end: Some(end),
         })
     }
 
-    /// Returns the databox whose credit is queried.
+    /// Returns the data box whose credit is queried.
+    #[must_use]
     pub fn id(&self) -> &DataBoxId {
         &self.id
     }
 
-    /// Returns the optional history start date.
-    pub fn from(&self) -> Option<Date> {
-        self.from
+    /// Returns the inclusive history start date, if this is a history query.
+    #[must_use]
+    pub fn start(&self) -> Option<Date> {
+        self.start
     }
 
-    /// Returns the optional history end date.
-    pub fn to(&self) -> Option<Date> {
-        self.to
+    /// Returns the exclusive history end date, if this is a history query.
+    #[must_use]
+    pub fn end(&self) -> Option<Date> {
+        self.end
     }
 }
 
@@ -70,7 +90,7 @@ impl CreditQuery {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct CreditInfo {
-    /// Current credit in haléře, if supplied by ISDS.
+    /// Current credit in haléře; `None` when ISDS does not report a credit account.
     pub current_credit: Option<i64>,
     /// Notification e-mail address associated with the credit account.
     pub notification_email: Option<String>,
@@ -105,7 +125,7 @@ pub enum CreditEventDetails {
     },
     /// A postal data message charge associated with event type 3.
     PostalMessage {
-        /// Recipient databox ID.
+        /// Recipient data box ID.
         recipient_id: DataBoxId,
         /// Postal data message identifier.
         postal_message_id: String,

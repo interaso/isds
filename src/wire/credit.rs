@@ -1,122 +1,86 @@
-use jiff::Timestamp;
 use jiff::civil::Date;
 use roxmltree::Node;
 
-use crate::error::{Error, Result};
-use crate::model::{
-    CreditEvent, CreditEventDetails, CreditInfo, CreditQuery, DataBoxId, DataVaultChange,
-};
-use crate::wire::soap::{self, ISDS_NS};
+use crate::error::Result;
+use crate::model::{CreditEvent, CreditEventDetails, CreditInfo, CreditQuery, DataVaultChange};
+use crate::wire::soap::{self, SoapVersion};
+use crate::wire::xml;
 
-pub(crate) fn credit_info_request(query: &CreditQuery) -> Result<Vec<u8>> {
-    soap::request("DataBoxCreditInfo", |writer| {
-        soap::text_element(writer, "dbID", query.id().as_str())?;
-        soap::nillable_text_element(
-            writer,
-            "ciFromDate",
-            query.from().map(|value| value.to_string()).as_deref(),
-        )?;
+pub(crate) fn credit_info_request(query: &CreditQuery) -> Vec<u8> {
+    soap::request(SoapVersion::Soap11, "DataBoxCreditInfo", |writer| {
+        xml::text_element(writer, "dbID", query.id().as_str())?;
+        xml::nillable_value(writer, "ciFromDate", query.start())?;
         // The lowercase `d` is intentional and required by the official XSD.
-        soap::nillable_text_element(
-            writer,
-            "ciTodate",
-            query.to().map(|value| value.to_string()).as_deref(),
-        )?;
-        Ok(())
+        xml::nillable_value(writer, "ciTodate", query.end())
     })
 }
 
 pub(crate) fn decode_credit_info(response: Node<'_, '_>) -> Result<CreditInfo> {
     soap::status(response, "db")?.into_result()?;
-    let current_credit = soap::optional_text(response, ISDS_NS, "currentCredit")?
-        .map(|value| soap::parse(&value, "currentCredit"))
-        .transpose()?;
-    let notification_email = soap::optional_text(response, ISDS_NS, "notifEmail")?;
     let mut events = Vec::new();
-
-    if let Some(records) = soap::child(response, ISDS_NS, "ciRecords")? {
-        for record in soap::children(records, ISDS_NS, "ciRecord") {
-            if !soap::is_nil(record) {
+    if let Some(records) = xml::child(response, "ciRecords")? {
+        for record in xml::children(records, "ciRecord") {
+            if !xml::is_nil(record) {
                 events.push(parse_credit_event(record)?);
             }
         }
     }
-
     Ok(CreditInfo {
-        current_credit,
-        notification_email,
+        current_credit: xml::optional(response, "currentCredit")?,
+        notification_email: xml::optional_text(response, "notifEmail")?,
         events,
     })
 }
 
 fn parse_credit_event(node: Node<'_, '_>) -> Result<CreditEvent> {
-    let time = soap::parse::<Timestamp>(
-        &soap::required_text(node, ISDS_NS, "ciEventTime")?,
-        "ciEventTime",
-    )?;
-    let event_type = required_parsed::<i64>(node, "ciEventType")?;
-    let credit_change = required_parsed::<i64>(node, "ciCreditChange")?;
-    let credit_after = required_parsed::<i64>(node, "ciCreditAfter")?;
-    let details = parse_event_details(node)?;
-
     Ok(CreditEvent {
-        time,
-        event_type,
-        credit_change,
-        credit_after,
-        details,
+        time: xml::required(node, "ciEventTime")?,
+        event_type: xml::required(node, "ciEventType")?,
+        credit_change: xml::required(node, "ciCreditChange")?,
+        credit_after: xml::required(node, "ciCreditAfter")?,
+        details: parse_event_details(node)?,
     })
 }
 
+/// Decodes the `gCiRecord` choice, which depends on the event type.
 fn parse_event_details(node: Node<'_, '_>) -> Result<CreditEventDetails> {
-    if let Some(transaction_id) = soap::optional_text(node, ISDS_NS, "ciTransID")? {
+    if let Some(transaction_id) = xml::optional_text(node, "ciTransID")? {
         return Ok(CreditEventDetails::Transaction { transaction_id });
     }
 
-    if soap::child(node, ISDS_NS, "ciRecipientID")?.is_some()
-        || soap::child(node, ISDS_NS, "ciPDZID")?.is_some()
-    {
-        let recipient = soap::required_text(node, ISDS_NS, "ciRecipientID")?;
-        let recipient_id = DataBoxId::new(recipient)
-            .map_err(|_| Error::invalid_response("ciRecipientID is not a valid databox ID"))?;
-        let postal_message_id = soap::required_text(node, ISDS_NS, "ciPDZID")?;
+    if xml::child(node, "ciRecipientID")?.is_some() || xml::child(node, "ciPDZID")?.is_some() {
         return Ok(CreditEventDetails::PostalMessage {
-            recipient_id,
-            postal_message_id,
+            recipient_id: xml::data_box_id(
+                xml::required_text(node, "ciRecipientID")?,
+                "ciRecipientID",
+            )?,
+            postal_message_id: xml::required_text(node, "ciPDZID")?,
         });
     }
 
-    if soap::child(node, ISDS_NS, "ciNewCapacity")?.is_some() {
+    if xml::child(node, "ciNewCapacity")?.is_some() {
         return Ok(CreditEventDetails::DataVault(DataVaultChange {
-            new_capacity: required_parsed(node, "ciNewCapacity")?,
-            new_from: required_parsed::<Date>(node, "ciNewFrom")?,
-            new_to: required_parsed::<Date>(node, "ciNewTo")?,
-            old_capacity: optional_parsed(node, "ciOldCapacity")?,
-            old_from: optional_parsed(node, "ciOldFrom")?,
-            old_to: optional_parsed(node, "ciOldTo")?,
-            done_by: soap::optional_text(node, ISDS_NS, "ciDoneBy")?,
+            new_capacity: xml::required(node, "ciNewCapacity")?,
+            new_from: xml::required::<Date>(node, "ciNewFrom")?,
+            new_to: xml::required::<Date>(node, "ciNewTo")?,
+            old_capacity: xml::optional(node, "ciOldCapacity")?,
+            old_from: xml::optional(node, "ciOldFrom")?,
+            old_to: xml::optional(node, "ciOldTo")?,
+            done_by: xml::optional_text(node, "ciDoneBy")?,
         }));
     }
 
-    if let Some(done_by) = soap::optional_text(node, ISDS_NS, "ciDoneBy")? {
+    if let Some(done_by) = xml::optional_text(node, "ciDoneBy")? {
         return Ok(CreditEventDetails::Administrative { done_by });
     }
 
     Ok(CreditEventDetails::Unknown)
 }
 
-fn required_parsed<T: std::str::FromStr>(node: Node<'_, '_>, name: &str) -> Result<T> {
-    soap::parse(&soap::required_text(node, ISDS_NS, name)?, name)
-}
-
-fn optional_parsed<T: std::str::FromStr>(node: Node<'_, '_>, name: &str) -> Result<Option<T>> {
-    soap::optional_text(node, ISDS_NS, name)?
-        .map(|value| soap::parse(&value, name))
-        .transpose()
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::model::DataBoxId;
+
     use super::*;
 
     fn query() -> CreditQuery {
@@ -125,7 +89,7 @@ mod tests {
 
     #[test]
     fn current_credit_request_uses_nil_dates_and_exact_todate_spelling() {
-        let xml = String::from_utf8(credit_info_request(&query()).unwrap()).unwrap();
+        let xml = String::from_utf8(credit_info_request(&query())).unwrap();
         assert!(xml.contains("<dbID>egtk37z</dbID>"));
         assert!(xml.contains("<ciFromDate xsi:nil=\"true\"/>"));
         assert!(xml.contains("<ciTodate xsi:nil=\"true\"/>"));

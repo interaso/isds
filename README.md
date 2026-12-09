@@ -5,24 +5,24 @@
 [![docs.rs](https://docs.rs/isds/badge.svg)](https://docs.rs/isds)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 
-A high-level asynchronous Rust client for Czech **ISDS / datové schránky**.
+A high-level asynchronous Rust client for the Czech data box system **ISDS / datové schránky**.
 
-The crate supports username/password authentication, ordinary and large-volume messages, databox lookup, and credit information. It uses the canonical `datovka.gov.cz` and `datovka-test.gov.cz` services and does not require `libdatovka`. The current `reqwest`/rustls backend uses `aws-lc-rs`/`aws-lc-sys`, which builds bundled native code and may require a supported C/CMake toolchain.
+The crate supports username/password authentication, standard and large messages, data box lookup, and credit information. It uses the canonical `datovka.gov.cz` and `datovka-test.gov.cz` services and does not require `libdatovka`. The current `reqwest`/rustls backend uses `aws-lc-rs`/`aws-lc-sys`, which builds bundled native code and may require a supported C/CMake toolchain.
+
+The API reference is on [docs.rs](https://docs.rs/isds).
 
 ## Features
 
 - Explicit test or production environment selection.
 - Async, cheaply cloneable `Client` backed by `reqwest` and rustls.
-- One `send_message` API that automatically selects ordinary `CreateMessage` or large-message operations (`UploadAttachment` followed by `CreateBigMessage`).
+- One `send_message` API that automatically selects standard `CreateMessage` or large-message operations (`UploadAttachment` followed by `CreateBigMessage`).
 - Binary and XML attachments with strict base64 handling and verified large-message upload hashes.
 - Sent/received message pages with explicit offsets, limits, time filters, and state masks.
 - Standard and large-message download, standalone envelope download, delivery information, delivery events, and mark-read.
-- Exact-ID and criteria-based databox lookup, with descriptive type variants and raw-code fallback for specialized or future types.
+- Exact-ID and criteria-based data box lookup, with descriptive type variants and raw-code fallback for specialized or future types.
 - Current credit and typed credit history in exact integer haléře.
 - Structured transport, HTTP, SOAP, ISDS-status, and decoding errors.
 - Redacted credentials and attachment content in debugging output.
-- Optional `serde` feature for serializing `MessageId` and `DataBoxId` as strings and validating them during deserialization.
-- Optional `tracing` feature for privacy-safe request spans and response metadata.
 
 ## Installation
 
@@ -30,17 +30,19 @@ The crate supports username/password authentication, ordinary and large-volume m
 cargo add isds
 ```
 
-The crate is pre-1.0, so API changes may occur between minor releases. Rust 1.89 or newer is supported. Optional ID serialization is enabled with `cargo add isds --features serde`.
+The crate is pre-1.0, so API changes may occur between minor releases. Rust 1.89 or newer is supported.
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `serde` | No | Serializes `MessageId` and `DataBoxId` as strings and validates them during deserialization |
+| `tracing` | No | Privacy-safe request spans and response metadata |
 
 ## Quick start
 
 The client requires a Tokio runtime. Construction performs no network request.
 
 ```rust,no_run
-use bytes::Bytes;
-use isds::{
-    Attachment, Client, Credentials, DataBoxId, Environment, OutgoingMessage,
-};
+use isds::{Attachment, Client, Credentials, DataBoxId, Environment, OutgoingMessage};
 
 async fn example() -> isds::Result<()> {
     let client = Client::builder(Environment::Test)
@@ -54,17 +56,18 @@ async fn example() -> isds::Result<()> {
     let state = client.check_data_box(&recipient).await?;
     assert!(state.is_active());
 
-    let message = OutgoingMessage::new(recipient.clone(), "Synthetic example")
-        .with_attachment(Attachment::main(
+    let message = OutgoingMessage::new(recipient, "Synthetic example").with_attachment(
+        Attachment::main(
             "document.txt",
-            mime::TEXT_PLAIN,
-            Bytes::from_static("Hello, ISDS — žluťoučký".as_bytes()),
-        ));
+            isds::mime::TEXT_PLAIN,
+            "Hello, ISDS — žluťoučký",
+        ),
+    );
 
     // Acceptance by ISDS is not the same as delivery to the recipient.
     let sent = client.send_message(&message, None).await?;
     let delivery = client.delivery_info(&sent.id).await?;
-    println!("message {} has state {:?}", sent.id, delivery.state);
+    println!("message {} has state {:?}", sent.id, delivery.status.state);
     Ok(())
 }
 ```
@@ -72,6 +75,8 @@ async fn example() -> isds::Result<()> {
 `Environment::Production` must be selected explicitly. The client never follows redirects, never disables server certificate validation, and sends Basic credentials only to the fixed environment endpoints.
 
 `MessageId` and `DataBoxId` support `new`, `FromStr`, and `TryFrom` for borrowed or owned strings. String input is always validated. An existing ID can be consumed into its raw string with `String::from(id)` or `id.into()`; use `as_str()` when borrowing is sufficient.
+
+Received messages, records, and delivery information share the same structure: `envelope` (identification, parties, and metadata), `status` (`MessageStatus`: state, times, mode, and attachment summary), and, where ISDS returns them, `integrity` (`MessageIntegrity`: hash and optional qualified timestamp).
 
 ## Examples
 
@@ -85,13 +90,13 @@ The [`examples`](examples/) directory contains compile-checked consumer examples
 
 | Example | Demonstrates | Command |
 | --- | --- | --- |
-| [lookup.rs](examples/lookup.rs) | State checks, exact lookup, typed databox types, criteria search | `cargo run --example lookup -- <databox-id> [firm-name]` |
+| [lookup.rs](examples/lookup.rs) | State checks, exact lookup, typed data box types, criteria search | `cargo run --example lookup -- <data-box-id> [business-name]` |
 | [credit.rs](examples/credit.rs) | Owner information, current credit, seven-day history | `cargo run --example credit` |
-| [send_message.rs](examples/send_message.rs) | Files, metadata, automatic ordinary/large-message sending | `cargo run --example send_message -- <recipient-id> <file> [mime-type] [sender-reference]` |
+| [send_message.rs](examples/send_message.rs) | Files, metadata, automatic standard/large-message sending | `cargo run --example send_message -- <recipient-id> <file> [mime-type] [sender-reference]` |
 | [download_message.rs](examples/download_message.rs) | Automatic download, attachment metadata, delivery events | `cargo run --example download_message -- <message-id>` |
-| [inbox_worker.rs](examples/inbox_worker.rs) | Delivery-by-login, durable idempotent persistence, mark-read | Integration template; does not make network requests when run |
+| [inbox_worker.rs](examples/inbox_worker.rs) | Delivery by login, durable idempotent persistence, mark-read | Integration template; does not make network requests when run |
 
-Running a network example contacts the selected ISDS environment. Sending creates a real data message, and received-message listing can trigger legal delivery-by-login. Use test accounts and non-sensitive content. The download example deliberately leaves mark-read commented out until durable storage is in place.
+Running a network example contacts the selected ISDS environment. Sending creates a real data message, and received-message listing can trigger legal delivery by login. Use test accounts and non-sensitive content. The download example deliberately leaves mark-read commented out until durable storage is in place.
 
 ## Optional serde support
 
@@ -102,7 +107,7 @@ Enable the `serde` feature when embedding IDs in serde-enabled application model
 isds = { version = "0.1.0", features = ["serde"] }
 ```
 
-`MessageId` and `DataBoxId` serialize as strings. Deserialization calls the same validators as their `new` constructors, including the databox Luhn32 check, so invalid IDs cannot be constructed through serde. The feature is disabled by default and does not add serde implementations to unrelated models.
+`MessageId` and `DataBoxId` serialize as strings. Deserialization calls the same validators as their `new` constructors, including the data box ID check character (Luhn mod 32), so invalid IDs cannot be constructed through serde. The feature does not add serde implementations to unrelated models.
 
 ## Optional tracing
 
@@ -126,9 +131,9 @@ fn main() {
 }
 ```
 
-Each HTTP request has a debug-level `isds.request` span containing the ISDS operation name, fixed service endpoint, and environment. After the response body is read, a debug event records its HTTP status and buffered byte count. Request-transport and response-reading failures also emit debug events. Use `RUST_LOG=isds=debug` to enable these records or a more restrictive filter to silence them.
+Each HTTP request has a debug-level `isds.request` span containing the ISDS operation name, fixed service endpoint, and environment. After the response body is read, a debug event records its HTTP status and buffered byte count. Request-transport and response-reading failures also emit debug events.
 
-Credentials, authorization headers, databox and message IDs, XML bodies, and attachment contents are never included at any level. Disabling the default-off feature removes this crate's instrumentation and direct `tracing` dependency. HTTP/TLS dependencies may still emit independent `log` or `tracing` records under their own targets; in particular, `reqwest` uses `log`.
+Credentials, authorization headers, data box and message IDs, XML bodies, and attachment contents are never included at any level. Disabling the feature removes this crate's instrumentation and direct `tracing` dependency. HTTP/TLS dependencies may still emit independent `log` or `tracing` records under their own targets; in particular, `reqwest` uses `log`.
 
 ## Supported operations
 
@@ -144,9 +149,9 @@ Credentials, authorization headers, databox and message IDs, XML bodies, and att
 | `download_message` | `MessageDownload` or `BigMessageDownload`, with optional envelope detection | `/DS/dz` or `/DS/vodz` |
 | `download_message_envelope` | `MessageEnvelopeDownload` | `/DS/dx` |
 | `delivery_info` | `GetDeliveryInfo` | `/DS/dx` |
-| `mark_message_downloaded` | `MarkMessageAsDownloaded` | `/DS/dx` |
+| `mark_message_read` | `MarkMessageAsDownloaded` | `/DS/dx` |
 
-`/DS/vodz` uses the selected environment's `ws2` host and SOAP 1.2. The other operations use `ws1` and SOAP 1.1.
+`/DS/vodz` uses the selected environment's `ws2` host and SOAP 1.2. The other operations use `ws1` and SOAP 1.1. The ISDS operation names are also registered as rustdoc search aliases.
 
 `VerifyMessage` is intentionally not presented as pre-send validation: the current ISDS documentation describes it as obsolete hash retrieval.
 
@@ -154,7 +159,7 @@ Pure response models are `#[non_exhaustive]`, allowing new ISDS response fields 
 
 ## Delivery and inbox safety
 
-**`list_received_messages` can trigger legal delivery-by-login. It is not a harmless read-only probe.** Use it in production only when that legal effect is intended.
+**`list_received_messages` can trigger legal delivery by login. It is not a harmless read-only probe.** Use it in production only when that legal effect is intended.
 
 A safe consumer workflow is:
 
@@ -162,13 +167,13 @@ A safe consumer workflow is:
 2. Download it. `Client` validates that the returned message ID matches the requested ID before returning the message.
 3. Verify the message content as required by the application.
 4. Durably persist it or hand it to a durable processor.
-5. Only then call `mark_message_downloaded`, which marks the message as read and is separate from legal delivery.
+5. Only then call `mark_message_read`, which marks the message as read (`MarkMessageAsDownloaded`) and is separate from legal delivery.
 
-Message IDs are opaque. `MessageId`'s `Ord` implementation provides deterministic lexicographic ordering for container use only; it never represents chronology or pagination. List offsets start at 1; the default explicit limit is 1000, and the crate performs no hidden auto-pagination.
+Message IDs are opaque. `MessageId`'s `Ord` implementation provides deterministic lexicographic ordering for container use only; it never represents chronology or pagination. The crate performs no hidden auto-pagination.
 
-Public date/time types use `jiff` 0.2 (currently 0.2.46), so downstream `jiff` 0.2 values can be supplied without conversion. Credit-history bounds are Czech-local civil dates with an exclusive upper bound; the credit example explicitly uses `Europe/Prague` and tomorrow to include today. Message-list time filters apply to `dmDeliveryTime`, not submission or legal-acceptance timestamps.
+Credit-history bounds (`CreditQuery::history(id, start, end)`) are Czech-local civil dates with an exclusive `end`; the credit example explicitly uses `Europe/Prague` and tomorrow to include today. Message-list time filters apply to `dmDeliveryTime`, not submission or legal-acceptance timestamps.
 
-States 4 and 5 are represented by `MessageState::PlacedInRecipientBox` and `MessageState::DeliveredByFiction`, without requiring numeric comparisons. Messages in these states cannot yet be downloaded through `MessageDownload`; ISDS can return `1222`. Delivery processing can also return `3006` to a received-list call. Applications should implement bounded, operation-aware retry policies themselves.
+States 4 and 5 are represented by `MessageState::PlacedInRecipientBox` and `MessageState::DeliveredByFiction`, without requiring numeric comparisons. According to the ISDS web-service documentation, downloading a received message in either state fails with status `1222` (`ServiceErrorKind::MessageNotDownloadable`). Treat `1222` as "retry later": the inbox-worker example requests both delivered states and simply retries such messages on its next run. Delivery processing can also return `3006` to a received-list call. Applications should implement bounded, operation-aware retry policies themselves.
 
 ## Message modes
 
@@ -180,31 +185,60 @@ States 4 and 5 are represented by `MessageState::PlacedInRecipientBox` and `Mess
 | `Some(MessageMode::Standard)` | Force `CreateMessage` | Call `MessageDownload` directly |
 | `Some(MessageMode::Large)` | Force sequential uploads and `CreateBigMessage` | Call `BigMessageDownload` directly |
 
-Automatic download performs two service requests. Forced standard or large download performs one, which is useful when `MessageRecord::mode` is already known. `Message`, `MessageRecord`, and `MessageEnvelopeDetails` also expose `mode: Option<MessageMode>`; `None` means ISDS did not supply the mode.
+Automatic download performs two service requests. Forced standard or large download performs one, which is useful when `MessageRecord::status.mode` is already known. `None` in `MessageStatus::mode` means ISDS did not supply the mode.
 
 ## Sending and ambiguous outcomes
 
-`send_message` and `mark_message_downloaded` are never automatically retried. A timeout or connection failure during sending has an **ambiguous outcome**: ISDS may have accepted the message. Reconcile using sent-message queries before submitting the same content again.
+`send_message` and `mark_message_read` are never automatically retried. A timeout or connection failure during sending has an **ambiguous outcome**: ISDS may have accepted the message. Reconcile using `list_sent_messages` before submitting the same content again.
 
-`send_message` sums decoded attachment bytes. Totals up to and including 20 MiB use `CreateMessage` by default; larger totals use `UploadAttachment` followed by `CreateBigMessage`. Configure the boundary with `ClientBuilder::large_message_threshold_bytes` and the default 100 MiB decoded-attachment maximum with `ClientBuilder::max_attachment_bytes`. Messages above the configured maximum are rejected before any network request.
-
-The default total request timeout is 30 seconds. For large uploads on slow connections, set a longer timeout with `ClientBuilder::timeout`.
+`send_message` sums decoded attachment bytes and selects the large-message operations only when the total exceeds the configured threshold. Messages above the configured maximum or other limits below are rejected before any network request.
 
 For large messages, the client uploads attachments sequentially and verifies returned SHA-256, SHA-512, SHA3-256, or SHA3-512 hashes locally before `CreateBigMessage`. Unknown future hash algorithms remain usable and are checked by ISDS during creation. Unused uploads expire after approximately two hours according to the ISDS guide.
 
-All messages and downloads are fully buffered. Base64 increases their encoded size and memory usage. The default maximum response size is 256 MiB and is configurable with `ClientBuilder::max_response_bytes`. MTOM/XOP and streaming attachments are deferred.
-
-Both standard and large downloads decode the inline `dmFile` attachments returned by ISDS.
+All messages and downloads are fully buffered. Base64 increases their encoded size and memory usage. Both standard and large downloads decode the inline `dmFile` attachments returned by ISDS; inline XML attachments keep their original text, with only the namespace declarations inherited from the response added to the root element. MTOM/XOP and streaming attachments are deferred.
 
 Successful parsing, message download, and `GetDeliveryInfo` do **not** constitute local XMLDSig/CMS/CAdES verification. Signed ZFO operations are deferred.
 
+## Limits and defaults
+
+| Setting | Default | Configuration |
+| --- | --- | --- |
+| Connect timeout | 10 s | `ClientBuilder::connect_timeout` |
+| Total request timeout | 30 s; raise it for large uploads on slow connections | `ClientBuilder::timeout` |
+| Maximum response size | 256 MiB | `ClientBuilder::max_response_bytes` |
+| Large-message threshold | 20 MiB of decoded attachments; a total equal to the threshold is still sent as a standard message | `ClientBuilder::large_message_threshold_bytes` |
+| Maximum decoded attachments per message | 100 MiB | `ClientBuilder::max_attachment_bytes` |
+| Message-list offset and limit | Offset 1, limit 1000 | `MessageListQuery::offset`, `MessageListQuery::limit` |
+| Attachments per outgoing message | At most 100 | Fixed |
+| Message annotation | At most 255 characters | Fixed |
+| Sender/recipient reference numbers and file identifications | At most 50 characters each | Fixed |
+
 ## Errors
 
-`Error` distinguishes invalid input, transport failures, authentication failures, unexpected HTTP statuses, SOAP faults, ISDS service statuses, oversized responses, and invalid responses.
+`Error` distinguishes invalid input, transport failures, authentication failures, unexpected HTTP statuses, SOAP faults, ISDS service statuses, oversized responses, and invalid responses. Each operation documents its failure cases on docs.rs.
 
-`ServiceError::kind` classifies `1222` as `ServiceErrorKind::MessageNotDownloadable` and `3006` as `ServiceErrorKind::DeliveryInProgress`; other statuses return `ServiceErrorKind::Other`. This allows retry decisions without comparing raw strings. The exact code remains a string with leading zeroes through `ServiceError::code`, which also preserves unknown and future statuses alongside the server message and optional reference number.
+| Situation | Suggested handling |
+| --- | --- |
+| `Error::Transport` from `send_message` | Unknown outcome: reconcile through `list_sent_messages` before sending again |
+| `Error::Service` with `ServiceErrorKind::MessageNotDownloadable` (`1222`) | Retry the download later |
+| `Error::Service` with `ServiceErrorKind::DeliveryInProgress` (`3006`) | Retry the received-message listing later |
+| `Error::InvalidInput` | Fix the request; nothing was sent |
 
-Databox lookup `0002` (no result) and `0003` (truncated result) are represented as ordinary `DataBoxSearchResult` outcomes rather than transport failures. Informational status `0009` sets `DataBoxSearchResult::postal_delivery_restricted` while preserving returned records.
+`ServiceError::kind` returns `ServiceErrorKind::Other` for statuses without a dedicated kind. The exact code remains a string with leading zeroes through `ServiceError::code`, which also preserves unknown and future statuses alongside the server message and optional reference number.
+
+Data box lookup `0002` (no result) and `0003` (truncated result) are represented as ordinary `DataBoxSearchResult` outcomes rather than errors. Informational status `0009` sets `DataBoxSearchResult::postal_delivery_restricted` while preserving returned records.
+
+## Public dependencies
+
+Types from these crates appear in the public API. Their versions are part of this crate's compatibility contract, and the crate re-exports them so applications can use matching versions without adding their own dependency:
+
+| Crate | Version | Re-export |
+| --- | --- | --- |
+| `jiff` | 0.2 | `isds::jiff` |
+| `bytes` | 1 | `isds::bytes` |
+| `mime` | 0.3 | `isds::mime` |
+
+`reqwest` 0.13 errors appear through `Error::Transport`.
 
 ## Live tests against the official test environment
 
@@ -215,13 +249,13 @@ Default tests are offline. Live tests are `#[ignore]`d, and their endpoint is ha
 | `ISDS_RUN_LIVE_TESTS` | Explicit opt-in; must be exactly `1` |
 | `ISDS_TEST_SENDER_USERNAME` | Sender account username |
 | `ISDS_TEST_SENDER_PASSWORD` | Sender account password |
-| `ISDS_TEST_SENDER_BOX_ID` | Sender databox ID |
+| `ISDS_TEST_SENDER_BOX_ID` | Sender data box ID |
 | `ISDS_TEST_RECIPIENT1_USERNAME` | First recipient account username |
 | `ISDS_TEST_RECIPIENT1_PASSWORD` | First recipient account password |
-| `ISDS_TEST_RECIPIENT1_BOX_ID` | First recipient databox ID |
+| `ISDS_TEST_RECIPIENT1_BOX_ID` | First recipient data box ID |
 | `ISDS_TEST_RECIPIENT2_USERNAME` | Second recipient account username |
 | `ISDS_TEST_RECIPIENT2_PASSWORD` | Second recipient account password |
-| `ISDS_TEST_RECIPIENT2_BOX_ID` | Second recipient databox ID |
+| `ISDS_TEST_RECIPIENT2_BOX_ID` | Second recipient data box ID |
 
 Run the lifecycle serially:
 
@@ -231,21 +265,11 @@ ISDS_RUN_LIVE_TESTS=1 cargo test --test live -- --ignored --test-threads=1
 
 The lifecycle sends fresh synthetic messages to both recipients and separately exercises automatic large-message selection with a 20 MiB + 1 byte attachment, including download and byte comparison. Use only test accounts and non-sensitive content. It never retries a send and never targets production.
 
-## Development checks
+## Development
 
-```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked
-cargo test --all-features --locked
-cargo check --examples --locked
-RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked
-cargo package --locked --allow-dirty
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, the offline checks run by CI, and changelog and release guidelines, and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Schema source URLs and SHA-256 hashes are recorded in [SCHEMAS.md](SCHEMAS.md). Runtime endpoints are selected independently because the official test-hosted WSDLs currently contain production `soap:address` values.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md#changelog-and-releases) for development, changelog, and release guidelines, and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## Deferred capabilities
 

@@ -98,14 +98,14 @@ async fn authenticates_and_queries_all_test_accounts() -> LiveResult {
             .await?;
         assert!(credit.events.is_empty());
 
-        let today = jiff::Zoned::now().date();
-        let history_start = today.checked_sub(Span::new().days(7))?;
+        // Seven Czech calendar days including today; the end date is exclusive.
+        let today = Timestamp::now().in_tz("Europe/Prague")?.date();
         identity
             .client
             .credit_info(&CreditQuery::history(
                 identity.box_id.clone(),
-                history_start,
-                today,
+                today.checked_sub(Span::new().days(6))?,
+                today.checked_add(Span::new().days(1))?,
             )?)
             .await?;
     }
@@ -176,8 +176,8 @@ async fn sends_downloads_and_marks_messages_for_both_recipients() -> LiveResult 
         assert_eq!(delivery.envelope.id, sent.id);
         let envelope = recipient.client.download_message_envelope(&sent.id).await?;
         assert_eq!(envelope.envelope.id, sent.id);
-        assert_ne!(envelope.mode, Some(MessageMode::Large));
-        recipient.client.mark_message_downloaded(&sent.id).await?;
+        assert_ne!(envelope.status.mode, Some(MessageMode::Large));
+        recipient.client.mark_message_read(&sent.id).await?;
     }
     Ok(())
 }
@@ -207,21 +207,21 @@ async fn automatically_sends_and_downloads_a_large_message() -> LiveResult {
 
     let sent = sender.client.send_message(&outgoing, None).await?;
     let sent_record = wait_for_sent(&sender, &sent.id, started).await?;
-    assert_eq!(sent_record.mode, Some(MessageMode::Large));
+    assert_eq!(sent_record.status.mode, Some(MessageMode::Large));
 
     let downloaded = download_when_ready(&recipient, &sent.id, started, None).await?;
-    assert_eq!(downloaded.mode, Some(MessageMode::Large));
-    assert_eq!(downloaded.attachment_count, Some(1));
+    assert_eq!(downloaded.status.mode, Some(MessageMode::Large));
+    assert_eq!(downloaded.status.attachment_count, Some(1));
     assert_eq!(downloaded.attachments.len(), 1);
     assert_eq!(downloaded.attachments[0].content(), &expected_content);
 
     let envelope = recipient.client.download_message_envelope(&sent.id).await?;
     assert_eq!(envelope.envelope.id, sent.id);
-    assert_eq!(envelope.mode, Some(MessageMode::Large));
-    assert_eq!(envelope.attachment_count, Some(1));
+    assert_eq!(envelope.status.mode, Some(MessageMode::Large));
+    assert_eq!(envelope.status.attachment_count, Some(1));
     let delivery = recipient.client.delivery_info(&sent.id).await?;
     assert_eq!(delivery.envelope.id, sent.id);
-    recipient.client.mark_message_downloaded(&sent.id).await?;
+    recipient.client.mark_message_read(&sent.id).await?;
     Ok(())
 }
 
@@ -262,7 +262,7 @@ async fn download_when_ready(
     };
     for _ in 0..30 {
         // This intentionally runs only in the test environment. Listing received
-        // messages performs ISDS delivery-by-login for accessible messages.
+        // messages performs ISDS delivery by login for accessible messages.
         match recipient.client.list_received_messages(&query).await {
             Ok(page) => {
                 let Some(record) = page.records.iter().find(|record| &record.envelope.id == id)
@@ -271,7 +271,7 @@ async fn download_when_ready(
                     continue;
                 };
                 if matches!(
-                    record.state,
+                    record.status.state,
                     MessageState::PlacedInRecipientBox | MessageState::DeliveredByFiction
                 ) {
                     tokio::time::sleep(Duration::from_secs(1)).await;

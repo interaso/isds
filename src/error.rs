@@ -23,7 +23,8 @@ pub struct ServiceError {
 }
 
 impl ServiceError {
-    pub(crate) fn new(
+    /// Creates a service error, for example to test application error handling.
+    pub fn new(
         code: impl Into<String>,
         message: impl Into<String>,
         reference_number: Option<String>,
@@ -36,6 +37,7 @@ impl ServiceError {
     }
 
     /// Returns the untouched ISDS status code, including leading zeroes.
+    #[must_use]
     pub fn code(&self) -> &str {
         &self.code
     }
@@ -44,6 +46,7 @@ impl ServiceError {
     ///
     /// Unknown and unclassified statuses return [`ServiceErrorKind::Other`];
     /// the original status remains available through [`ServiceError::code`].
+    #[must_use]
     pub fn kind(&self) -> ServiceErrorKind {
         match self.code.as_str() {
             "1222" => ServiceErrorKind::MessageNotDownloadable,
@@ -53,11 +56,13 @@ impl ServiceError {
     }
 
     /// Returns the human-readable message supplied by ISDS.
+    #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
 
     /// Returns the optional ISDS request reference number.
+    #[must_use]
     pub fn reference_number(&self) -> Option<&str> {
         self.reference_number.as_deref()
     }
@@ -75,23 +80,26 @@ impl std::error::Error for ServiceError {}
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// The supplied identifier, query, or client configuration is invalid.
+    /// The supplied identifier, query, message, or client configuration is invalid.
+    ///
+    /// Detected locally; no request was sent.
     #[error("invalid input for {field}: {message}")]
     InvalidInput {
-        /// Name of the invalid input field.
+        /// Rust name of the invalid field or setting, for diagnostics only.
         field: &'static str,
         /// Description of the violated invariant.
         message: String,
     },
 
-    /// An HTTP request could not be completed.
+    /// An HTTP request could not be completed, including timeouts.
     ///
-    /// If this occurs while sending a message, the server may already have
-    /// accepted it. Reconcile through sent-message queries before resending.
-    #[error("HTTP transport failed: {0}")]
+    /// If this occurs while sending a message, ISDS may already have accepted
+    /// it. Reconcile through [`Client::list_sent_messages`](crate::Client::list_sent_messages)
+    /// before sending again.
+    #[error("HTTP transport failed")]
     Transport(#[from] reqwest::Error),
 
-    /// ISDS rejected the supplied authentication credentials.
+    /// ISDS rejected the credentials (HTTP 401 or 403).
     #[error("ISDS authentication failed with HTTP status {status}")]
     Authentication {
         /// Numeric HTTP status code.
@@ -114,11 +122,11 @@ pub enum Error {
         message: String,
     },
 
-    /// ISDS returned a non-success application status.
-    #[error("{0}")]
+    /// ISDS returned a non-success status code; see [`ServiceError::kind`].
+    #[error(transparent)]
     Service(#[from] ServiceError),
 
-    /// The response exceeded the configured byte limit.
+    /// The response exceeded [`ClientBuilder::max_response_bytes`](crate::ClientBuilder::max_response_bytes).
     #[error("ISDS response exceeded the configured {limit}-byte limit")]
     ResponseTooLarge {
         /// Maximum permitted response size in bytes.
@@ -134,6 +142,14 @@ pub enum Error {
 }
 
 impl Error {
+    /// Returns whether a request failed because a timeout elapsed.
+    ///
+    /// A timed-out send has an ambiguous outcome; see [`Error::Transport`].
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Transport(error) if error.is_timeout())
+    }
+
     pub(crate) fn invalid_input(field: &'static str, message: impl Into<String>) -> Self {
         Self::InvalidInput {
             field,

@@ -1,15 +1,16 @@
+//! Large-message (`VoDZ`) operations: `UploadAttachment`, `CreateBigMessage`,
+//! and `BigMessageDownload`.
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use quick_xml::Writer;
-use quick_xml::events::{BytesStart, Event};
 use roxmltree::Node;
-use sha2::{Digest as _, Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use sha3::{Sha3_256, Sha3_512};
 
 use crate::error::{Error, Result};
-use crate::model::{Attachment, AttachmentType, Message, MessageId, OutgoingMessage, SentMessage};
-use crate::wire::soap::{ISDS_NS, SoapVersion};
-use crate::wire::{message, message_download, soap};
+use crate::model::{Attachment, AttachmentRole, OutgoingMessage};
+use crate::wire::soap::{self, SoapVersion};
+use crate::wire::{message_send, xml};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AttachmentHash {
@@ -17,85 +18,84 @@ pub(crate) struct AttachmentHash {
     algorithm: String,
 }
 
+/// An attachment accepted by `UploadAttachment`, referenced from `CreateBigMessage`.
 #[derive(Clone, Debug)]
 pub(crate) struct UploadedAttachment {
     attachment_id: String,
     hash1: AttachmentHash,
     hash2: AttachmentHash,
-    meta_type: AttachmentType,
+    role: AttachmentRole,
     guid: Option<String>,
-    up_file_guid: Option<String>,
+    parent_guid: Option<String>,
 }
 
 pub(crate) fn upload_attachment_request(attachment: &Attachment) -> Result<Vec<u8>> {
-    message::validate_attachment_type(attachment)?;
-    soap::request_with_version(SoapVersion::Soap12, "UploadAttachment", |writer| {
-        let mut file = BytesStart::new("dmFile");
-        let mime_type = attachment.mime_type().to_string();
-        file.push_attribute(("dmMimeType", mime_type.as_str()));
-        file.push_attribute(("dmFileDescr", attachment.description()));
-        writer.write_event(Event::Start(file))?;
-        soap::text_element(
-            writer,
-            "dmEncodedContent",
-            &BASE64.encode(attachment.content()),
-        )?;
-        writer.write_event(Event::End(quick_xml::events::BytesEnd::new("dmFile")))?;
-        Ok(())
-    })
+    message_send::validate_attachment_role(attachment)?;
+    let mime_type = attachment.mime_type().to_string();
+    Ok(soap::request(
+        SoapVersion::Soap12,
+        "UploadAttachment",
+        |writer| {
+            writer
+                .create_element("dmFile")
+                .with_attribute(("dmMimeType", mime_type.as_str()))
+                .with_attribute(("dmFileDescr", attachment.description()))
+                .write_inner_content(|writer| {
+                    xml::text_element(
+                        writer,
+                        "dmEncodedContent",
+                        &BASE64.encode(attachment.content()),
+                    )
+                })?;
+            Ok(())
+        },
+    ))
 }
 
+/// Decodes the upload result and verifies known hash algorithms locally.
 pub(crate) fn decode_upload_attachment(
     response: Node<'_, '_>,
     attachment: &Attachment,
 ) -> Result<UploadedAttachment> {
     soap::status(response, "dm")?.into_result()?;
-    let attachment_id = soap::required_text(response, ISDS_NS, "dmAttID")?;
     let hash1 = required_hash(response, "dmAttHash1")?;
     let hash2 = required_hash(response, "dmAttHash2")?;
     verify_hash(attachment, &hash1)?;
     verify_hash(attachment, &hash2)?;
     Ok(UploadedAttachment {
-        attachment_id,
+        attachment_id: xml::required_text(response, "dmAttID")?,
         hash1,
         hash2,
-        meta_type: attachment.meta_type().clone(),
+        role: attachment.role().clone(),
         guid: attachment.guid().map(str::to_owned),
-        up_file_guid: attachment.up_file_guid().map(str::to_owned),
+        parent_guid: attachment.parent_guid().map(str::to_owned),
     })
 }
 
 fn required_hash(response: Node<'_, '_>, name: &str) -> Result<AttachmentHash> {
-    let node = soap::child(response, ISDS_NS, name)?
-        .ok_or_else(|| Error::invalid_response(format!("{name} is missing")))?;
-    let value = soap::required_text(response, ISDS_NS, name)?;
-    let algorithm = node.attribute("AttHashAlg").ok_or_else(|| {
-        Error::invalid_response(format!(
-            "{name}/AttHashAlg is required for CreateBigMessage"
-        ))
-    })?;
-    if algorithm.is_empty() {
-        return Err(Error::invalid_response(format!(
-            "{name}/AttHashAlg must not be empty"
-        )));
-    }
+    let node = xml::required_child(response, name)?;
+    let algorithm = node
+        .attribute("AttHashAlg")
+        .filter(|algorithm| !algorithm.is_empty())
+        .ok_or_else(|| Error::invalid_response(format!("{name}/AttHashAlg is missing")))?;
     Ok(AttachmentHash {
-        value,
+        value: xml::required_text(response, name)?,
         algorithm: algorithm.to_owned(),
     })
 }
 
 fn verify_hash(attachment: &Attachment, hash: &AttachmentHash) -> Result<()> {
+    let content = attachment.content();
     let expected = match hash.algorithm.as_str() {
-        "SHA-256" => hex::encode(Sha256::digest(attachment.content())),
-        "SHA-512" => hex::encode(Sha512::digest(attachment.content())),
-        "SHA3-256" => hex::encode(Sha3_256::digest(attachment.content())),
-        "SHA3-512" => hex::encode(Sha3_512::digest(attachment.content())),
+        "SHA-256" => lower_hex(&Sha256::digest(content)),
+        "SHA-512" => lower_hex(&Sha512::digest(content)),
+        "SHA3-256" => lower_hex(&Sha3_256::digest(content)),
+        "SHA3-512" => lower_hex(&Sha3_512::digest(content)),
         // ISDS explicitly allows algorithms to change. Unknown algorithms remain
         // usable and are verified by ISDS again during CreateBigMessage.
         _ => return Ok(()),
     };
-    if hash.value.eq_ignore_ascii_case(&expected) {
+    if hash.value.trim().eq_ignore_ascii_case(&expected) {
         Ok(())
     } else {
         Err(Error::invalid_response(format!(
@@ -105,74 +105,61 @@ fn verify_hash(attachment: &Attachment, hash: &AttachmentHash) -> Result<()> {
     }
 }
 
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}
+
 pub(crate) fn create_large_message_request(
     message: &OutgoingMessage,
     uploaded: &[UploadedAttachment],
 ) -> Result<Vec<u8>> {
-    message::validate_outgoing(message)?;
-    if uploaded.is_empty() {
-        return Err(Error::invalid_input(
-            "uploaded_attachments",
-            "CreateBigMessage requires at least one uploaded attachment",
-        ));
-    }
+    message_send::validate_outgoing(message)?;
     if uploaded.len() != message.attachments.len() {
         return Err(Error::invalid_input(
-            "uploaded_attachments",
+            "attachments",
             "every large-message attachment must have exactly one upload result",
         ));
     }
-
-    soap::request_with_version(SoapVersion::Soap12, "CreateBigMessage", |writer| {
-        message::write_envelope(writer, message)?;
-        write_external_files(writer, uploaded)
-    })
-}
-
-fn write_external_files(
-    writer: &mut Writer<Vec<u8>>,
-    uploaded: &[UploadedAttachment],
-) -> soap::XmlResult {
-    writer.write_event(Event::Start(BytesStart::new("dmFiles")))?;
-    for attachment in uploaded {
-        let mut file = BytesStart::new("dmExtFile");
-        file.push_attribute(("dmFileMetaType", attachment.meta_type.as_str()));
-        file.push_attribute(("dmAttID", attachment.attachment_id.as_str()));
-        file.push_attribute(("dmAttHash1", attachment.hash1.value.as_str()));
-        file.push_attribute(("dmAttHash1Alg", attachment.hash1.algorithm.as_str()));
-        file.push_attribute(("dmAttHash2", attachment.hash2.value.as_str()));
-        file.push_attribute(("dmAttHash2Alg", attachment.hash2.algorithm.as_str()));
-        if let Some(guid) = &attachment.guid {
-            file.push_attribute(("dmFileGuid", guid.as_str()));
-        }
-        if let Some(guid) = &attachment.up_file_guid {
-            file.push_attribute(("dmUpFileGuid", guid.as_str()));
-        }
-        writer.write_event(Event::Empty(file))?;
-    }
-    writer.write_event(Event::End(quick_xml::events::BytesEnd::new("dmFiles")))?;
-    Ok(())
-}
-
-pub(crate) fn decode_create_large_message(response: Node<'_, '_>) -> Result<SentMessage> {
-    message::decode_create_message(response)
-}
-
-pub(crate) fn large_message_download_request(id: &MessageId) -> Result<Vec<u8>> {
-    soap::request_with_version(SoapVersion::Soap12, "BigMessageDownload", |writer| {
-        soap::text_element(writer, "dmID", id.as_str())
-    })
-}
-
-pub(crate) fn decode_large_message_download(response: Node<'_, '_>) -> Result<Message> {
-    message_download::decode_download(response)
+    Ok(soap::request(
+        SoapVersion::Soap12,
+        "CreateBigMessage",
+        |writer| {
+            message_send::write_envelope(writer, message)?;
+            xml::element(writer, "dmFiles", |writer| {
+                for attachment in uploaded {
+                    let mut file = writer
+                        .create_element("dmExtFile")
+                        .with_attribute(("dmFileMetaType", attachment.role.as_str()))
+                        .with_attribute(("dmAttID", attachment.attachment_id.as_str()))
+                        .with_attribute(("dmAttHash1", attachment.hash1.value.as_str()))
+                        .with_attribute(("dmAttHash1Alg", attachment.hash1.algorithm.as_str()))
+                        .with_attribute(("dmAttHash2", attachment.hash2.value.as_str()))
+                        .with_attribute(("dmAttHash2Alg", attachment.hash2.algorithm.as_str()));
+                    if let Some(guid) = &attachment.guid {
+                        file = file.with_attribute(("dmFileGuid", guid.as_str()));
+                    }
+                    if let Some(guid) = &attachment.parent_guid {
+                        file = file.with_attribute(("dmUpFileGuid", guid.as_str()));
+                    }
+                    file.write_empty()?;
+                }
+                Ok(())
+            })
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use roxmltree::Document;
 
     use crate::model::{DataBoxId, MessageMode};
+    use crate::wire::message_download::decode_download;
 
     use super::*;
 
@@ -211,8 +198,6 @@ mod tests {
         <dmStatus><dmStatusCode>0000</dmStatusCode><dmStatusMessage>OK</dmStatusMessage></dmStatus>
       </BigMessageDownloadResponse></env:Body></env:Envelope>"#;
 
-    use roxmltree::Document;
-
     #[test]
     fn upload_uses_soap_12_and_only_the_documented_attributes() {
         let xml = String::from_utf8(upload_attachment_request(&attachment()).unwrap()).unwrap();
@@ -224,8 +209,8 @@ mod tests {
     }
 
     #[test]
-    fn upload_rejects_an_empty_custom_attachment_type() {
-        let attachment = attachment().with_meta_type(AttachmentType::Other(String::new()));
+    fn upload_rejects_an_empty_custom_attachment_role() {
+        let attachment = attachment().with_role(AttachmentRole::Other(String::new()));
         assert!(matches!(
             upload_attachment_request(&attachment),
             Err(Error::InvalidInput {
@@ -319,11 +304,11 @@ mod tests {
         let message = soap::decode(
             LARGE_DOWNLOAD_RESPONSE.as_bytes(),
             "BigMessageDownloadResponse",
-            decode_large_message_download,
+            decode_download,
         )
         .unwrap();
-        assert_eq!(message.mode, Some(MessageMode::Large));
-        assert_eq!(message.attachment_count, Some(1));
+        assert_eq!(message.status.mode, Some(MessageMode::Large));
+        assert_eq!(message.status.attachment_count, Some(1));
         assert_eq!(message.attachments.len(), 1);
         assert_eq!(
             message.attachments[0].content().as_ref(),
@@ -337,7 +322,7 @@ mod tests {
         let error = soap::decode(
             invalid.as_bytes(),
             "BigMessageDownloadResponse",
-            decode_large_message_download,
+            decode_download,
         )
         .unwrap_err();
         assert!(matches!(error, Error::InvalidResponse { .. }));

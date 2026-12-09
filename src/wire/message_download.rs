@@ -1,68 +1,31 @@
 use roxmltree::Node;
 
 use crate::error::{Error, Result};
-use crate::model::{Message, MessageId};
-use crate::wire::message_common;
-use crate::wire::soap::{self, ISDS_NS};
+use crate::model::Message;
+use crate::wire::soap;
+use crate::wire::{message_common, xml};
 
-pub(crate) fn download_request(id: &MessageId) -> Result<Vec<u8>> {
-    soap::request("MessageDownload", |writer| {
-        soap::text_element(writer, "dmID", id.as_str())
-    })
-}
-
+/// Decodes `MessageDownloadResponse` and `BigMessageDownloadResponse`, which
+/// share the `dmReturnedMessage` structure.
 pub(crate) fn decode_download(response: Node<'_, '_>) -> Result<Message> {
-    if soap::child(response, ISDS_NS, "dmStatus")?.is_some() {
-        soap::status(response, "dm")?.into_result()?;
-    }
-    let returned = soap::child(response, ISDS_NS, "dmReturnedMessage")?
-        .filter(|node| !soap::is_nil(*node))
-        .ok_or_else(|| Error::invalid_response("dmReturnedMessage is missing"))?;
-    let contents = soap::child(returned, ISDS_NS, "dmDm")?
-        .ok_or_else(|| Error::invalid_response("dmReturnedMessage/dmDm is missing"))?;
-
-    let envelope = message_common::parse_envelope(contents)?;
+    soap::check_optional_status(response, "dm")?;
+    let returned = xml::required_child(response, "dmReturnedMessage")?;
+    let contents = xml::required_child(returned, "dmDm")?;
     let attachments = message_common::parse_attachments(contents)?;
-    let hash = message_common::parse_hash(returned)?;
-    let qualified_timestamp = soap::optional_text(returned, ISDS_NS, "dmQTimestamp")?
-        .map(|value| message_common::decode_base64(&value, "dmQTimestamp"))
-        .transpose()?;
-    let delivery_time = message_common::optional_timestamp(returned, "dmDeliveryTime")?;
-    let acceptance_time = message_common::optional_timestamp(returned, "dmAcceptanceTime")?;
-    let state = message_common::required_state(returned)?;
-    let attachment_size = message_common::optional_i64(returned, "dmAttachmentSize")?;
-    let message_type = returned.attribute("dmType").map(str::to_owned);
-    let special_message_flag = returned
-        .attribute("specMessFlag")
-        .map(|value| soap::parse(value, "specMessFlag"))
-        .transpose()?;
-    let attachment_count = returned
-        .attribute("attsNum")
-        .map(|value| soap::parse::<u32>(value, "attsNum"))
-        .transpose()?;
-    if let Some(expected) = attachment_count {
-        let actual = u32::try_from(attachments.len())
-            .map_err(|_| Error::invalid_response("decoded attachment count exceeds u32"))?;
-        if expected != actual {
-            return Err(Error::invalid_response(
-                "attsNum does not match the decoded attachment count",
-            ));
-        }
+    let status = message_common::parse_status(returned)?;
+    if status
+        .attachment_count
+        .is_some_and(|expected| usize::try_from(expected).ok() != Some(attachments.len()))
+    {
+        return Err(Error::invalid_response(
+            "attsNum does not match the decoded attachment count",
+        ));
     }
-
     Ok(Message {
-        envelope,
+        envelope: message_common::parse_envelope(contents)?,
+        status,
+        integrity: message_common::parse_integrity(returned)?,
         attachments,
-        hash,
-        qualified_timestamp,
-        delivery_time,
-        acceptance_time,
-        state,
-        attachment_size,
-        message_type,
-        special_message_flag,
-        mode: message_common::optional_message_mode(returned)?,
-        attachment_count,
     })
 }
 
@@ -70,7 +33,7 @@ pub(crate) fn decode_download(response: Node<'_, '_>) -> Result<Message> {
 mod tests {
     use bytes::Bytes;
 
-    use crate::model::{AttachmentType, MessageState};
+    use crate::model::{AttachmentRole, MessageId, MessageState};
 
     use super::*;
 
@@ -98,7 +61,12 @@ mod tests {
     #[test]
     fn request_uses_the_opaque_message_id() {
         let id = MessageId::new("00042").unwrap();
-        let xml = String::from_utf8(download_request(&id).unwrap()).unwrap();
+        let xml = String::from_utf8(message_common::message_id_request(
+            soap::SoapVersion::Soap11,
+            "MessageDownload",
+            &id,
+        ))
+        .unwrap();
         assert!(xml.contains("<MessageDownload "));
         assert!(xml.contains("<dmID>00042</dmID>"));
     }
@@ -114,18 +82,18 @@ mod tests {
         assert_eq!(message.envelope.id.as_str(), "00042");
         assert_eq!(message.envelope.sender_type, 31);
         assert_eq!(message.envelope.recipient_id.unwrap().as_str(), "n94k37v");
-        assert_eq!(message.state, MessageState::DeliveredByLogin);
-        assert_eq!(message.message_type.as_deref(), Some("O"));
-        assert_eq!(message.special_message_flag, Some(9));
-        assert_eq!(message.attachment_count, Some(2));
-        assert_eq!(message.hash.algorithm.as_deref(), Some("SHA-256"));
+        assert_eq!(message.status.state, MessageState::DeliveredByLogin);
+        assert_eq!(message.status.message_type.as_deref(), Some("O"));
+        assert_eq!(message.status.special_message_flag, Some(9));
+        assert_eq!(message.status.attachment_count, Some(2));
+        assert_eq!(message.integrity.hash.algorithm.as_deref(), Some("SHA-256"));
         assert_eq!(
-            message.hash.bytes,
+            message.integrity.hash.bytes,
             Bytes::from_static(&[0, 1, 2, 253, 254, 255])
         );
-        assert_eq!(message.qualified_timestamp, None);
+        assert_eq!(message.integrity.qualified_timestamp, None);
         assert_eq!(message.attachments.len(), 2);
-        assert_eq!(message.attachments[0].meta_type(), &AttachmentType::Main);
+        assert_eq!(message.attachments[0].role(), &AttachmentRole::Main);
         assert_eq!(
             message.attachments[0].content(),
             &Bytes::from_static(&[0, 1, 2, 253, 254, 255])

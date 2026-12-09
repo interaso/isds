@@ -18,13 +18,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let id = MessageId::new(raw_id)?;
     let client = common::client()?;
 
-    // Automatically selects ordinary or large-volume download.
+    // Automatically selects standard or large-message download.
     let message = client.download_message(&id, None).await?;
     println!(
         "message {}: state={:?}, mode={:?}, attachments={}",
         message.envelope.id,
-        message.state,
-        message.mode,
+        message.status.state,
+        message.status.mode,
         message.attachments.len()
     );
     for attachment in &message.attachments {
@@ -32,20 +32,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "attachment {}: type={}, role={}, bytes={}",
             attachment.description(),
             attachment.mime_type(),
-            attachment.meta_type().as_str(),
+            attachment.role().as_str(),
             attachment.content().len()
         );
     }
 
     let delivery = client.delivery_info(&id).await?;
-    println!("delivery state: {:?}", delivery.state);
+    println!("delivery state: {:?}", delivery.status.state);
     for event in delivery.events {
         println!("event at {:?}: {:?}", event.time, event.description);
     }
 
     // Persist the message durably and idempotently in your application first.
     // After that transaction succeeds, mark it as read:
-    // client.mark_message_downloaded(&id).await?;
+    // client.mark_message_read(&id).await?;
 
     Ok(())
 }

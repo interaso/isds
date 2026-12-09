@@ -6,10 +6,10 @@ rust-version = "1.89"
 description = "Async high-level client for Czech ISDS data boxes"
 license = "MIT"
 repository = "https://github.com/interaso/isds"
-documentation = "https://docs.rs/isds"
 readme = "README.md"
 keywords = ["isds", "databox", "czech", "soap"]
 categories = ["api-bindings"]
+include = ["/src", "/examples", "/tests", "/CHANGELOG.md", "/LICENSE", "/README.md", "/SCHEMAS.md"]
 
 [features]
 default = []
@@ -19,13 +19,11 @@ tracing = ["dep:tracing"]
 [dependencies]
 base64 = "0.23"
 bytes = "1"
-futures-util = "0.3"
-hex = "0.4"
 jiff = "0.2"
 mime = "0.3"
 quick-xml = "0.42"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
-roxmltree = "0.21"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+roxmltree = "0.21.2"
 secrecy = "0.10"
 serde = { version = "1", optional = true }
 sha2 = "0.11"
@@ -43,7 +41,9 @@ wiremock = "0.6"
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
 missing_docs = "warn"
 unsafe_code = "forbid"

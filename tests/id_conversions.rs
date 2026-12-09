@@ -15,7 +15,7 @@ fn message_id_supports_fallible_string_input_and_infallible_output() {
 }
 
 #[test]
-fn databox_id_supports_fallible_string_input_and_infallible_output() {
+fn data_box_id_supports_fallible_string_input_and_infallible_output() {
     let borrowed = DataBoxId::try_from("egtk37z").unwrap();
     let owned = DataBoxId::try_from(String::from("egtk37z")).unwrap();
     assert_eq!(owned, borrowed);

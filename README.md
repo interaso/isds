@@ -104,7 +104,7 @@ Enable the `serde` feature when embedding IDs in serde-enabled application model
 
 ```toml
 [dependencies]
-isds = { version = "0.1.0", features = ["serde"] }
+isds = { version = "0.2.0", features = ["serde"] }
 ```
 
 `MessageId` and `DataBoxId` serialize as strings. Deserialization calls the same validators as their `new` constructors, including the data box ID check character (Luhn mod 32), so invalid IDs cannot be constructed through serde. The feature does not add serde implementations to unrelated models.
@@ -115,7 +115,7 @@ Enable the `tracing` feature to instrument HTTP operations. The application conf
 
 ```toml
 [dependencies]
-isds = { version = "0.1.0", features = ["tracing"] }
+isds = { version = "0.2.0", features = ["tracing"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ```
 

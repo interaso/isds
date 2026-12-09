@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
 
 - Re-exported the public-API dependencies as `isds::jiff`, `isds::bytes`, and `isds::mime`.
@@ -35,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Base64 decoding skips the whitespace-removal copy when the encoded content contains no whitespace.
 - The release workflow runs the complete CI workflow, including the MSRV and musl jobs, before publishing.
 - The published package no longer contains repository-only files such as `.github/` and `AGENTS.md`.
+- The license now names Interactive Solutions s.r.o. as the copyright holder.
 
 ### Removed
 
@@ -77,5 +80,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Switched inbox retry handling and live-test polling to typed service-error kinds.
 - Documented returned-message ID validation and corrected native-build and dependency-logging guidance.
 
-[Unreleased]: https://github.com/interaso/isds/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/interaso/isds/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/interaso/isds/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/interaso/isds/releases/tag/v0.1.0
